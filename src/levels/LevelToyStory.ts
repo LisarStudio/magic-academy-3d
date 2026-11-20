@@ -8194,9 +8194,13 @@ export class LevelToyStory {
       // audit measured the original house bounds; this cut follows the two
       // stair runs rather than removing a large rectangular section of floor.
       const stairStartX = this.highHouseCenter.x - houseSize.x * 0.5 + wallThickness + 0.75;
-      const stairEndX = stairStartX + 6.0;
+      // Two longer runs turn the original steep 6 m rise into a comfortable
+      // shallow stair. Keep tread visuals, the deck opening and walk supports
+      // on the same anchors so Wukong never has to fight a collider seam.
+      const stairRunLength = 8.5;
+      const stairEndX = stairStartX + stairRunLength;
       const stairZ = this.highHouseCenter.z - houseSize.z * 0.5 + wallThickness + 1.0;
-      const stairClearance = 0.82;
+      const stairClearance = 1.12;
       const houseMesh = house.children.find((part) => (part as THREE.Mesh).isMesh) as THREE.Mesh | undefined;
       const geometryPrepStartedAt = performance.now();
       if (houseMesh?.geometry.index) {
@@ -8216,7 +8220,7 @@ export class LevelToyStory {
         const lowerMin = new THREE.Vector3(stairStartX - stairClearance, 0, stairZ - stairClearance).applyMatrix4(worldToHouseLocal);
         const lowerMax = new THREE.Vector3(stairEndX + stairClearance, 0, stairZ + stairClearance).applyMatrix4(worldToHouseLocal);
         const upperMin = new THREE.Vector3(stairEndX - stairClearance, 0, stairZ - stairClearance).applyMatrix4(worldToHouseLocal);
-        const upperMax = new THREE.Vector3(stairEndX + stairClearance, 0, stairZ + 6.0 + stairClearance).applyMatrix4(worldToHouseLocal);
+        const upperMax = new THREE.Vector3(stairEndX + stairClearance, 0, stairZ + stairRunLength + stairClearance).applyMatrix4(worldToHouseLocal);
         const upperYLocal = new THREE.Vector3(this.highHouseCenter.x, upperY, this.highHouseCenter.z)
           .applyMatrix4(worldToHouseLocal).y;
         const normalMatrix = new THREE.Matrix3().getNormalMatrix(houseMesh.matrixWorld);
@@ -8365,11 +8369,11 @@ export class LevelToyStory {
       };
       const clearBounds = {
         minX: stairStartX - stairClearance, maxX: stairEndX + stairClearance,
-        minZ: stairZ - stairClearance, maxZ: stairZ + 6.0 + stairClearance,
+        minZ: stairZ - stairClearance, maxZ: stairZ + stairRunLength + stairClearance,
       };
       const xCuts = [supportMinX, clearBounds.minX, stairEndX - stairClearance, stairEndX + stairClearance, clearBounds.maxX, supportMaxX]
         .map((x) => THREE.MathUtils.clamp(x, supportMinX, supportMaxX)).sort((a, b) => a - b);
-      const zCuts = [supportMinZ, clearBounds.minZ, stairZ - stairClearance, stairZ + stairClearance, stairZ + 6.0 + stairClearance, clearBounds.maxZ, supportMaxZ]
+      const zCuts = [supportMinZ, clearBounds.minZ, stairZ - stairClearance, stairZ + stairClearance, stairZ + stairRunLength + stairClearance, clearBounds.maxZ, supportMaxZ]
         .map((z) => THREE.MathUtils.clamp(z, supportMinZ, supportMaxZ)).sort((a, b) => a - b);
       for (let xi = 0; xi < xCuts.length - 1; xi++) {
         const minX = xCuts[xi], maxX = xCuts[xi + 1];
@@ -8381,19 +8385,19 @@ export class LevelToyStory {
           const inLowerFlightWell = cx > stairStartX - stairClearance && cx < stairEndX + stairClearance &&
             cz > stairZ - stairClearance && cz < stairZ + stairClearance;
           const inUpperFlightWell = cx > stairEndX - stairClearance && cx < stairEndX + stairClearance &&
-            cz > stairZ - stairClearance && cz < stairZ + 6.0 + stairClearance;
+            cz > stairZ - stairClearance && cz < stairZ + stairRunLength + stairClearance;
           if (inLowerFlightWell || inUpperFlightWell) continue;
           addUpperSupport(`abandoned_house_upper_floor_support_${xi}_${zi}`, maxX - minX, maxZ - minZ, cx, cz);
         }
       }
 
-      // Functional L stair sized to the 1.7 m player: two 6 m runs, 15
-      // risers per run (~20 cm each), with a turning landing between them.
+      // Wider L stair with 22 shallow risers per 8.5 m run and a broad turn.
+      // The continuous hidden ramps provide forgiving footing between treads.
       // Treads reuse the house's existing material and one instanced draw call.
-      const treadCount = 15;
-      const treadWidth = 1.35;
+      const treadCount = 22;
+      const treadWidth = 1.9;
       const treadDepth = 0.46;
-      const runLength = 6.0;
+      const runLength = stairRunLength;
       const risePerStep = (houseUpperFloorTopY - houseFloorTopY) / (treadCount * 2);
       const stairMaterial = (Array.isArray(houseMesh?.material) ? houseMesh?.material[0] : houseMesh?.material)?.clone();
       if (stairMaterial) {
@@ -8404,28 +8408,27 @@ export class LevelToyStory {
         const quaternion = new THREE.Quaternion();
         const scale = new THREE.Vector3(1, 1, 1);
         let instance = 0;
-        // First flight runs along X, so its 1.35 m tread width rotates across Z.
+        // First flight runs along X, so its tread width rotates across Z.
         quaternion.setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI / 2);
         for (let i = 0; i < treadCount; i++) {
-          const x = supportMinX + 0.75 + i * (runLength / (treadCount - 1));
+          const x = stairStartX + i * (runLength / (treadCount - 1));
           const y = houseFloorTopY + (i + 1) * risePerStep - 0.09;
-          matrix.compose(new THREE.Vector3(x, y, supportMinZ + 1.0), quaternion, scale);
+          matrix.compose(new THREE.Vector3(x, y, stairZ), quaternion, scale);
           treads.setMatrixAt(instance++, matrix);
         }
         quaternion.identity();
         for (let i = 0; i < treadCount; i++) {
-          const z = supportMinZ + 1.0 + i * (runLength / (treadCount - 1));
+          const z = stairZ + i * (runLength / (treadCount - 1));
           const y = houseFloorTopY + (treadCount + i + 1) * risePerStep - 0.09;
           quaternion.setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI / 2);
-          matrix.compose(new THREE.Vector3(supportMinX + 0.75 + runLength, y, z), quaternion, scale);
+          matrix.compose(new THREE.Vector3(stairEndX, y, z), quaternion, scale);
           treads.setMatrixAt(instance++, matrix);
         }
         treads.instanceMatrix.needsUpdate = true;
         this.sceneManager.scene.add(treads);
       }
-      // Matching invisible step tops make the stair follow the controller's
-      // normal 20 cm step-up path. The mesh is instanced, so all 30 supports
-      // add one draw call and avoid a long unsupported ramp snap.
+      // Matching invisible step tops follow the controller's step-up path.
+      // All 44 supports share one instanced mesh and avoid unsupported seams.
       const stairStepSupports = new THREE.InstancedMesh(
         new THREE.BoxGeometry(treadWidth, risePerStep, treadDepth), supportMaterial, treadCount * 2
       );
@@ -8484,7 +8487,7 @@ export class LevelToyStory {
       topLandingSupport.userData.walkableSupport = true;
       this.sceneManager.scene.add(topLandingSupport);
 
-      // Handrails sit just outside the 1.35 m clear walking width. They reuse
+      // Handrails sit just outside the 1.9 m clear walking width. They reuse
       // the cabin timber material, with four meshes total and no added lights.
       if (stairMaterial) {
         const railGeometry = new THREE.BoxGeometry(runLength + 0.12, 0.12, 0.10);
@@ -8503,10 +8506,10 @@ export class LevelToyStory {
           addRail(`abandoned_house_lower_stair_rail_${side}`, new THREE.Vector3(
             stairStartX + runLength * 0.5,
             houseFloorTopY + (landingY - houseFloorTopY) * 0.5 + 0.72,
-            stairZ + side * 0.78
+          stairZ + side * (treadWidth * 0.5 + 0.12)
           ), new THREE.Euler(0, 0, lowerAngle));
           addRail(`abandoned_house_upper_stair_rail_${side}`, new THREE.Vector3(
-            stairEndX + side * 0.78,
+            stairEndX + side * (treadWidth * 0.5 + 0.12),
             landingY + (houseUpperFloorTopY - landingY) * 0.5 + 0.72,
             stairZ + runLength * 0.5
           ), new THREE.Euler(-upperAngle, Math.PI / 2, 0));
