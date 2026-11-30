@@ -1,8 +1,8 @@
 {
-  "version": "0.0.79",
-  "cacheVersion": "0.0.79+f9d86b1.dirty.manual-kick-republish-20261130",
+  "version": "0.0.80",
+  "cacheVersion": "0.0.80+f9d86b1.dirty.local-mx3oxp8h",
   "commit": "f9d86b1b5a02aa1511a491f6f63389d91444ef83",
-  "buildId": "manual-kick-republish-20261130",
-  "builtAtUTC": "2026-11-30T19:41:57.0758611Z",
+  "buildId": "local-mx3oxp8h",
+  "builtAtUTC": "2026-11-30T19:58:28.865Z",
   "dirtyWorkingTree": true
 }
