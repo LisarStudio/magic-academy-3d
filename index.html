@@ -10,12 +10,9 @@
     <link rel="preload" as="image" href="./assets/ui/hud-vida-imperial.png?v=0.0.37" fetchpriority="high" />
     <link rel="preload" as="image" href="./assets/ui/hud-baculo-vida.png?v=0.0.37" />
     <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@500;700;900&family=Quicksand:wght@500;600;700&display=swap" rel="stylesheet">
-    <script type="module" crossorigin src="/magic-academy-3d/assets/index-BEaCFJ6K.js"></script>
-    <link rel="modulepreload" crossorigin href="/magic-academy-3d/assets/three-vendor-DXxsxiJN.js">
-    <link rel="stylesheet" crossorigin href="/magic-academy-3d/assets/index-Kei3USuI.css">
+    <script type="module" crossorigin src="/magic-academy-3d/assets/index-NGcLk5ZQ.js"></script>
+    <link rel="modulepreload" crossorigin href="/magic-academy-3d/assets/three-vendor-DQKEDNlP.js">
+    <link rel="stylesheet" crossorigin href="/magic-academy-3d/assets/index-ZHsXK1iO.css">
   </head>
   <body>
     <div id="app">
@@ -41,7 +38,7 @@
 
       <!-- Solo se muestra después de la cinemática de Nueva partida, durante la carga real del nivel. -->
       <section id="in-game-loading" class="in-game-loading hidden" role="status" aria-live="polite">
-        <video id="in-game-loading-video" class="in-game-loading-video" muted playsinline loop preload="none"></video>
+        <video id="in-game-loading-video" class="in-game-loading-video" muted playsinline preload="none"></video>
         <div class="in-game-loading-shade"></div>
         <div class="in-game-loading-content">
           <img class="in-game-loading-logo" data-loading-src="assets/ui/01_logo_wukong_reino_celestial.png" alt="Wukong — Los sellos del Reino Celestial, 悟空" />
@@ -250,6 +247,9 @@
           </div>
         </div>
 
+        <section id="exit-bridge-confirm" class="modal-screen exit-bridge-confirm hidden" role="dialog" aria-modal="true" aria-labelledby="exit-bridge-title">
+          <div class="exit-bridge-card"><h2 id="exit-bridge-title">¿Salir del nivel?</h2><p>El portal te llevará al siguiente destino.</p><div><button id="btn-exit-bridge-no" type="button">No</button><button id="btn-exit-bridge-yes" type="button">Sí</button></div></div>
+        </section>
         <div id="game-over-screen" class="modal-screen game-over-screen hidden" role="dialog" aria-modal="true" aria-labelledby="game-over-title">
           <div class="game-over-card">
             <h1 id="game-over-title">Se agotaron las vidas</h1>
@@ -450,13 +450,10 @@
               </div>
               <p id="dialog-error" class="dialog-error hidden" role="alert"></p>
               <div id="level-selector-content" class="dialog-content level-selector-content hidden" aria-labelledby="dialog-title">
-                <p class="level-selector-intro">Elige un nivel desbloqueado para continuar tu aventura.</p>
-                <button id="btn-level-1-select" class="level-selector-card" type="button">
-                  <span class="level-selector-card-kicker">REINO CELESTIAL</span>
-                  <strong>NIVEL 1</strong>
-                  <span>Nivel introductorio</span>
-                  <small id="level-selector-progress">Sin partida guardada</small>
-                </button>
+                <p class="level-selector-intro">Cada nivel nuevo exige 3 llaves m&#225;s. Cons&#237;guelas para desbloquear el siguiente destino.</p>
+                <div id="level-selector-cards" class="level-selector-cards" aria-label="Diez niveles de la campa&#241;a"></div>
+                <p id="level-selector-status" class="level-selector-status" role="status" aria-live="polite"></p>
+                <p class="level-selector-reward">RECOMPENSA SECRETA &middot; Completa los 10 niveles al 100% para revelar el desbloqueable.</p>
                 <div class="dialog-actions">
                   <button id="btn-level-selector-back" class="dialog-button" type="button">Volver al menú principal</button>
                 </div>
