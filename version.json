@@ -1,8 +1,8 @@
 {
-  "version": "0.0.83",
-  "cacheVersion": "0.0.83+f9d86b1.dirty.local-mx575sky",
+  "version": "0.0.84",
+  "cacheVersion": "0.0.84+f9d86b1.dirty.local-mx57dfjs",
   "commit": "f9d86b1b5a02aa1511a491f6f63389d91444ef83",
-  "buildId": "local-mx575sky",
-  "builtAtUTC": "2026-12-01T21:16:25.714Z",
+  "buildId": "local-mx57dfjs",
+  "builtAtUTC": "2026-12-01T21:22:22.072Z",
   "dirtyWorkingTree": true
 }
