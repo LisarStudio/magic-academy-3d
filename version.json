@@ -1,8 +1,8 @@
 {
-  "version": "0.0.80",
-  "cacheVersion": "0.0.80+f9d86b1.dirty.local-mx3oxp8h",
+  "version": "0.0.82",
+  "cacheVersion": "0.0.82+f9d86b1.dirty.local-mx56ils7",
   "commit": "f9d86b1b5a02aa1511a491f6f63389d91444ef83",
-  "buildId": "local-mx3oxp8h",
-  "builtAtUTC": "2026-11-30T19:58:28.865Z",
+  "buildId": "local-mx56ils7",
+  "builtAtUTC": "2026-12-01T20:58:23.815Z",
   "dirtyWorkingTree": true
 }
