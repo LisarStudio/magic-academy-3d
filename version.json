@@ -1,8 +1,8 @@
 {
-  "version": "0.0.85",
-  "cacheVersion": "0.0.85+f9d86b1.dirty.local-mx5baeje",
+  "version": "0.0.86",
+  "cacheVersion": "0.0.86+f9d86b1.dirty.local-mx6iv2c7",
   "commit": "f9d86b1b5a02aa1511a491f6f63389d91444ef83",
-  "buildId": "local-mx5baeje",
-  "builtAtUTC": "2026-12-01T23:11:59.258Z",
+  "buildId": "local-mx6iv2c7",
+  "builtAtUTC": "2026-12-02T19:31:46.711Z",
   "dirtyWorkingTree": true
 }
