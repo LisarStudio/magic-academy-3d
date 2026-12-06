@@ -1,8 +1,8 @@
 {
-  "version": "0.0.93",
-  "cacheVersion": "0.0.93+f9d86b1.dirty.animation-body-pose-20261206",
+  "version": "0.0.94",
+  "cacheVersion": "0.0.94+f9d86b1.dirty.chest-shader-warmup-20261206",
   "commit": "f9d86b1b5a02aa1511a491f6f63389d91444ef83",
-  "buildId": "animation-body-pose-20261206",
-  "builtAtUTC": "2026-12-06T21:35:46.163Z",
+  "buildId": "chest-shader-warmup-20261206",
+  "builtAtUTC": "2026-12-06T21:53:11.0055298Z",
   "dirtyWorkingTree": true
 }
