@@ -1,8 +1,8 @@
 {
-  "version": "0.0.111",
-  "cacheVersion": "0.0.111+f9d86b1.dirty.2026-12-07-staff-backposition-v111",
+  "version": "0.0.112",
+  "cacheVersion": "0.0.112+f9d86b1.dirty.2026-12-07-scene-proxy-warmup-v112",
   "commit": "f9d86b1b5a02aa1511a491f6f63389d91444ef83",
-  "buildId": "2026-12-07-staff-backposition-v111",
-  "builtAtUTC": "2026-12-07T23:30:00.000Z",
+  "buildId": "2026-12-07-scene-proxy-warmup-v112",
+  "builtAtUTC": "2026-12-07T07:23:00.000Z",
   "dirtyWorkingTree": true
 }
