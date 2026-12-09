@@ -375,7 +375,9 @@ export class AnimationController {
    * the staff equipped, use the regular jump pose to avoid weapon clipping.
    * Falling and landing can still take over naturally. */
   public playDoubleJump(): void {
-    if (!this.allActions.has('Wukong_NoWood_DoubleJump')) {
+    // This authored double-jump is unarmed. Reuse the armed jump when the
+    // staff is equipped so the carried weapon does not clip through the pose.
+    if (this.isArmed || !this.allActions.has('Wukong_NoWood_DoubleJump')) {
       this.playState('Jump', 0.08);
       return;
     }

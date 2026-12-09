@@ -87,6 +87,14 @@ try {
   const controller = new AnimationController(rig, clips);
   const actionMap = controller.allActions;
   const mixer = controller.mixer;
+  const doubleJumpStates = [];
+  controller.playState = (state) => doubleJumpStates.push(state);
+  controller.isArmed = false;
+  controller.playDoubleJump();
+  assert.equal(doubleJumpStates.pop(), 'Wukong_NoWood_DoubleJump', 'unarmed Wukong must keep his dedicated double-jump animation');
+  controller.isArmed = true;
+  controller.playDoubleJump();
+  assert.equal(doubleJumpStates.pop(), 'Jump', 'armed Wukong must use the staff-safe jump animation');
   const hips = nodes.find((node) => node.name.toLowerCase() === 'mixamorighips');
   const head = nodes.find((node) => node.name.toLowerCase() === 'mixamorighead');
   assert.ok(hips && head, 'sanitized GLB must expose hips and head bones');
