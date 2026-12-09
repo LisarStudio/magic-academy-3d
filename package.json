@@ -1,7 +1,7 @@
 {
   "name": "magic-academy-3d",
   "private": true,
-  "version": "0.0.128",
+  "version": "0.0.129",
   "description": "Windows desktop edition of La Leyenda de Wukong",
   "author": "Lisar Studio",
   "type": "module",

@@ -64,6 +64,26 @@ const beginGameplayEnd = gameSource.indexOf('private scheduleDeferredAnimationSt
 const beginGameplay = gameSource.slice(beginGameplayStart, beginGameplayEnd);
 assert.match(beginGameplay, /this\.hud\.fadeScreenIn\(0\)/, 'clear any interrupted full-screen fade before revealing loaded gameplay');
 
+const beginTransitionStart = menuSource.indexOf('private async beginTransition(');
+const beginTransitionEnd = menuSource.indexOf('private async finishTransition()', beginTransitionStart);
+assert.notEqual(beginTransitionStart, -1, 'new-game and continue transitions must exist');
+assert.notEqual(beginTransitionEnd, -1, 'transition setup must end before its completion handler');
+const beginTransition = menuSource.slice(beginTransitionStart, beginTransitionEnd);
+assert.match(beginTransition, /if \(mode === 'new'\) this\.primeStoryMedia\(\);\s*else this\.primeLevelTransitionMedia\(\)/, 'new-game gesture must prime prologue media while continue primes level-transition clips');
+const prologuePrimeStart = menuSource.indexOf('private primeStoryMedia(): void');
+const prologuePrimeEnd = menuSource.indexOf('private primeStorySoundtrack(): void', prologuePrimeStart);
+const prologuePrime = menuSource.slice(prologuePrimeStart, prologuePrimeEnd);
+assert.match(prologuePrime, /for \(const page of \[1, 2, 3, 5\][\s\S]*voice\.volume = 0;[\s\S]*voice\.muted = true[\s\S]*voice\.play\(\)/, 'silently unlock only the four clips in the prologue');
+assert.match(prologuePrime, /if \(this\.storyVoice === voice\) return/, 'a late primer must not pause a narration clip already in use');
+const transitionPrimeStart = menuSource.indexOf('private primeLevelTransitionMedia(): void');
+const transitionPrimeEnd = menuSource.indexOf('private primeStoryMedia(): void', transitionPrimeStart);
+const transitionPrime = menuSource.slice(transitionPrimeStart, transitionPrimeEnd);
+assert.match(transitionPrime, /voice\.volume = 0;[\s\S]*voice\.muted = true[\s\S]*if \(this\.storyVoice === voice\) return/, 'later-level clips must also be primed silently without interrupting active narration');
+const soundtrackPrimeStart = menuSource.indexOf('private primeStorySoundtrack(): void');
+const soundtrackPrimeEnd = menuSource.indexOf('private async fadeStoryMusic(', soundtrackPrimeStart);
+const soundtrackPrime = menuSource.slice(soundtrackPrimeStart, soundtrackPrimeEnd);
+assert.match(soundtrackPrime, /music\.volume = 0;[\s\S]*music\.muted = true[\s\S]*if \(this\.storyOverlay\) return[\s\S]*music\.pause\(\)/, 'a delayed soundtrack primer must not stop the live story music');
+
 const essentialError = new Error('essential player failed');
 await assert.rejects(
   prepareStartupHandoff(async () => { throw essentialError; }, async () => {}, () => {}),

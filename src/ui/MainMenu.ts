@@ -1578,30 +1578,42 @@ export class MainMenu {
     for (let i = 1; i <= 3; i++) {
       const voice = new Audio(`${base}assets/story/level1-to-level2/Pagina_${i}.mp3?v=${__APP_VERSION__}-normalized`);
       voice.preload = 'auto';
-      voice.volume = 0.001;
+      voice.volume = 0;
+      voice.muted = true;
       voice.load();
       this.levelTransitionVoicePool.push(voice);
-      // Prime playback during the menu's user gesture. The later cinematic
-      // starts after several awaits, beyond the browser's gesture window.
+      // Unlock this clip on the action that starts its own cinematic. Never
+      // allow a delayed primer to pause narration that has already begun.
       void voice.play().then(() => {
+        if (this.storyVoice === voice) return;
         voice.pause();
         try { voice.currentTime = 0; } catch { /* Metadata can still be loading. */ }
         voice.volume = 1;
+        voice.muted = false;
       }).catch((error) => console.info(`[Story] Narration ${i} awaits the next gameplay gesture.`, error));
     }
   }
 
   private primeStoryMedia(): void {
-    this.primeLevelTransitionMedia();
     if (this.storyAudioPrimed) return;
     this.storyAudioPrimed = true;
+    this.primeStorySoundtrack();
     const base = import.meta.env.BASE_URL;
     for (const page of [1, 2, 3, 5]) {
       const voice = new Audio(`${base}assets/story/pagina${page}.mp3?v=${__APP_VERSION__}`);
       voice.preload = 'auto';
-      voice.volume = 0.95;
+      voice.volume = 0;
+      voice.muted = true;
       voice.load();
       this.storyVoicePool.push(voice);
+      // New Game is the player's audio gesture. Prime only the four clips
+      // used by this prologue; priming later-level dialogue here made it
+      // start in the background on mobile and could queue narration early.
+      void voice.play().then(() => {
+        if (this.storyVoice === voice) return;
+        voice.pause();
+        try { voice.currentTime = 0; } catch { /* Metadata may still be loading. */ }
+      }).catch((error) => console.info(`[Story] Prologue narration ${page} awaits the next gameplay gesture.`, error));
     }
   }
 
@@ -1611,13 +1623,18 @@ export class MainMenu {
     const music = new Audio(`${base}assets/story/history_ost.mp3?v=${__APP_VERSION__}`);
     music.preload = 'auto';
     music.loop = true;
-    music.volume = 0.005;
+    music.volume = 0;
+    music.muted = true;
     this.storyMusic = music;
     music.load();
     void music.play().then(() => {
+      // Playback can resolve after the story overlay has taken ownership.
+      // In that case leave the live soundtrack running.
+      if (this.storyOverlay) return;
       music.pause();
       try { music.currentTime = 0; } catch { /* Wait until metadata when story begins. */ }
       music.volume = 0;
+      music.muted = false;
     }).catch((error) => console.info('[Story] Soundtrack is being preloaded for the cinematic.', error));
   }
 
