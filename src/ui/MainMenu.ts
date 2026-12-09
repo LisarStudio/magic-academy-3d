@@ -2,6 +2,7 @@ import { getControlModePreference, setControlModePreference, type ControlModePre
 import { getActiveSaveSlot, getSaveSlots } from '../core/SaveSlotStore';
 import type { SaveData } from '../core/SaveSlotStore';
 import { getSaveProgress } from '../core/GameProgress';
+import { CAMPAIGN_CARDS, CAMPAIGN_LEVEL_COUNT, highestUnlockedLevel, isCampaignRewardComplete, keysRequiredForLevel, progressionKeyCount } from '../core/LevelProgression';
 import { SaveSlotMenu, type ProgressExitDestination, type SaveSlotMenuMode } from './SaveSlotMenu';
 
 export type MenuState = 'Loading' | 'Intro' | 'MenuIdle' | 'StartingGame' | 'Playing';
@@ -17,13 +18,17 @@ interface MainMenuCallbacks {
   onStateChange: (state: MenuState) => void;
   onStartIntroMusic: () => Promise<boolean>;
   onBeginTransition: (mode: StartMode, slotId: number) => void;
-  onTransitionVideoReady?: () => void;
+  onTransitionVideoReady?: (mode: StartMode) => void;
   onTransitionComplete: (mode: StartMode, slotId: number) => Promise<void> | void;
+  onGameplayFrameReady?: () => Promise<void>;
+  onNarrativeStart?: () => Promise<void> | void;
+  onIntroPrologueStart?: () => void;
   onSaveSlotAction?: (mode: 'save' | 'load', slotId: number) => boolean;
   onSaveSlotClosed?: () => void;
   onPreferences: (preferences: MenuPreferences) => void;
   onSelect: () => void;
   onProgressCoinTick?: (index: number) => void;
+  consumeLevelUnlockAnimation?: (level: number) => boolean;
   onReturnToMenu?: () => void;
 }
 
@@ -47,6 +52,8 @@ export class MainMenu {
   private readonly confirmContent = document.getElementById('confirm-content')!;
   private readonly dialogError = document.getElementById('dialog-error')!;
   private readonly levelSelectorContent = document.getElementById('level-selector-content')!;
+  private readonly levelSelectorHome = this.levelSelectorContent.parentElement!;
+  private levelSelectorScreen: HTMLElement | null = null;
   private readonly saveSlotMenu: SaveSlotMenu;
   private readonly continueButton = document.getElementById('btn-continue') as HTMLButtonElement;
   private readonly newGameButton = document.getElementById('btn-new-game') as HTMLButtonElement;
@@ -58,6 +65,10 @@ export class MainMenu {
   private errorRetry: (() => void) | null = null;
   private loadingRetry: () => void = () => window.location.reload();
   private transitionStarted = false;
+  private transitionFinishing = false;
+  private startVideoExitStarted = false;
+  private startVideoExitWatchdog = 0;
+  private storyIrisOverlay: HTMLElement | null = null;
   private startVideoReady = false;
   private startVideoPreparation: Promise<void> | null = null;
   private loadingTipTimer = 0;
@@ -73,6 +84,20 @@ export class MainMenu {
   private introFallbackStarted = false;
   private introSkipPending = false;
   private introExitPending = false;
+  private storyPlayed = false;
+  private inGameLoadingShownAt = 0;
+  private inGameLoadingVideoPlay: Promise<boolean> = Promise.resolve(false);
+  private inGameLoadingProgress = 0;
+  private inGameLoadingProgressTimer = 0;
+  private storyMusic: HTMLAudioElement | null = null;
+  private storyVoice: HTMLAudioElement | null = null;
+  private readonly storyVoicePool: HTMLAudioElement[] = [];
+  private storyAudioPrimed = false;
+  private readonly levelTransitionVoicePool: HTMLAudioElement[] = [];
+  private levelTransitionAudioPrimed = false;
+  private storyOverlay: HTMLElement | null = null;
+  private storyTimer = 0;
+  private storyMusicFadeToken = 0;
 
   constructor(callbacks: MainMenuCallbacks) {
     this.callbacks = callbacks;
@@ -111,6 +136,11 @@ export class MainMenu {
   public async returnToMainMenu(): Promise<void> {
     this.transitionStarted = false;
     this.introExitPending = false;
+    // Gameplay result and pause overlays are siblings of the title screen, so
+    // they must be dismissed explicitly before bringing the menu back.
+    ['victory-screen', 'game-over-screen', 'pause-screen', 'in-game-loading-screen'].forEach((id) => {
+      document.getElementById(id)?.classList.add('hidden');
+    });
     this.introVideo.pause();
     this.introVideo.classList.remove('is-visible');
     this.startVideo.pause();
@@ -199,34 +229,144 @@ export class MainMenu {
   public showInGameLoading(): void {
     const screen = document.getElementById('in-game-loading');
     if (!screen) return;
+    this.inGameLoadingShownAt = performance.now();
+    screen.dataset.loadingShownAt = String(this.inGameLoadingShownAt);
+    delete screen.dataset.loadingHiddenAt;
     document.getElementById('btn-retry-in-game-loading')?.classList.add('hidden');
     const video = document.getElementById('in-game-loading-video') as HTMLVideoElement | null;
     const base = import.meta.env.BASE_URL;
+    const poster = document.getElementById('in-game-loading-poster') as HTMLImageElement | null;
+    if (poster) {
+      poster.fetchPriority = 'high';
+      poster.src = `${base}assets/ui/wukong-loading-poster.webp?v=${__APP_VERSION__}`;
+      poster.onerror = () => { poster.hidden = true; };
+    }
     screen.querySelectorAll<HTMLImageElement>('img[data-loading-src]').forEach((image) => {
-      image.fetchPriority = 'low';
-      image.src = `${base}${image.dataset.loadingSrc}?v=${__APP_VERSION__}`;
+      image.fetchPriority = 'high';
+      const assetPath = image.dataset.loadingSrc ?? '';
+      const cleanPath = assetPath.replace(/^\/+/, '');
+      const candidates = [
+        `${base}${cleanPath}?v=${__APP_VERSION__}`,
+        new URL(cleanPath, document.baseURI).href,
+        new URL(`/magic-academy-3d/${cleanPath}`, window.location.href).href,
+      ].filter((url, index, all) => all.indexOf(url) === index);
+      let candidateIndex = 0;
+      image.onerror = () => {
+        candidateIndex++;
+        if (candidateIndex < candidates.length) {
+          image.src = candidates[candidateIndex];
+          return;
+        }
+        console.error(`[LoadingScreen] Could not load UI art: ${assetPath}`, candidates);
+        image.hidden = true;
+      };
+      image.src = candidates[0];
       delete image.dataset.loadingSrc;
     });
     if (video) {
-      const poster = `${base}assets/ui/wukong-loading-poster.webp?v=${__APP_VERSION__}`;
-      video.poster = poster;
+      video.poster = poster?.src || `${base}assets/ui/wukong-loading-poster.webp?v=${__APP_VERSION__}`;
       // Let the transformed video element display its own poster, so its fallback
       // framing matches the live animation and never puts Wukong back under the UI.
       screen.style.backgroundImage = 'none';
-      video.setAttribute('fetchpriority', 'low');
-      if (!video.src.includes('wukong-loading-background-optimized.mp4')) {
-        video.src = `${base}assets/ui/wukong-loading-background-optimized.mp4?v=${__APP_VERSION__}`;
-        video.load();
-      }
-      void video.play().catch(() => { /* Keep the Blender-rendered poster visible. */ });
+      video.setAttribute('fetchpriority', 'high');
+      video.preload = 'auto';
+      this.primeInGameLoadingAnimation();
+      video.loop = true;
+      video.onplaying = () => screen.classList.add('has-playing-video');
+      video.onwaiting = () => screen.classList.remove('has-playing-video');
+      video.onerror = () => screen.classList.remove('has-playing-video');
     }
-    this.setInGameLoadingIndeterminate('Preparando a Wukong y el reino…');
+    // Keep the work completed underneath the story and visibly advance while
+    // the final scene initialization steps finish.
+    const bar = document.getElementById('in-game-loading-progress');
+    bar?.classList.remove('is-indeterminate');
+    if (bar) bar.style.width = `${this.inGameLoadingProgress}%`;
+    const label = document.getElementById('in-game-loading-status');
+    if (label) label.textContent = 'Preparando el nivel…';
+    const count = document.getElementById('in-game-loading-count');
+    if (count) count.textContent = 'Cargando recursos del nivel';
+    window.clearInterval(this.inGameLoadingProgressTimer);
+    const progressStarted = performance.now();
+    this.inGameLoadingProgressTimer = window.setInterval(() => {
+      const timedProgress = Math.min(90, Math.round((performance.now() - progressStarted) / 5000 * 90));
+      this.inGameLoadingProgress = Math.max(this.inGameLoadingProgress, timedProgress);
+      const progressBar = document.getElementById('in-game-loading-progress');
+      if (progressBar) progressBar.style.width = `${this.inGameLoadingProgress}%`;
+    }, 100);
     this.loadingTipIndex = Math.floor(Math.random() * this.loadingTips.length);
     this.updateLoadingTip();
     window.clearInterval(this.loadingTipTimer);
     this.loadingTipTimer = window.setInterval(() => this.updateLoadingTip(), 5000);
     screen.classList.remove('hidden');
     screen.classList.add('is-visible');
+  }
+
+  /** Fetch the short loading movie under the story, ahead of level resources. */
+  public primeInGameLoadingAnimation(): void {
+    const video = document.getElementById('in-game-loading-video') as HTMLVideoElement | null;
+    if (!video) return;
+    const base = import.meta.env.BASE_URL;
+    video.preload = 'auto';
+    video.setAttribute('fetchpriority', 'high');
+    video.poster = `${base}assets/ui/wukong-loading-poster.webp?v=${__APP_VERSION__}`;
+    if (!video.src.includes('wukong-loading-background-4s.mp4')) {
+      video.src = `${base}assets/ui/wukong-loading-background-4s.mp4?v=${__APP_VERSION__}`;
+      video.load();
+    }
+  }
+
+  /** Start the full loading movie as soon as the loading screen is shown, while
+   * remaining level resources prepare underneath it. */
+  public startInGameLoadingAnimation(): void {
+    const video = document.getElementById('in-game-loading-video') as HTMLVideoElement | null;
+    if (!video) return;
+    video.loop = false;
+    this.inGameLoadingVideoPlay = new Promise<boolean>((resolve) => {
+      let settled = false;
+      let metadataTimer = 0;
+      let playbackStartTimer = 0;
+      let playbackStarted = false;
+      const finish = (played: boolean) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(metadataTimer);
+        window.clearTimeout(playbackStartTimer);
+        video.removeEventListener('playing', onPlaying);
+        resolve(played);
+      };
+      const onPlaying = () => finish(true);
+      const startPlayback = () => {
+        if (playbackStarted) return;
+        playbackStarted = true;
+        video.removeEventListener('loadedmetadata', startPlayback);
+        video.addEventListener('playing', onPlaying, { once: true });
+        if (Number.isFinite(video.duration) && video.duration > 0) {
+          // A slight speed-up preserves the full loading movie while leaving
+          // room for the fade within the five-second handoff budget.
+          video.playbackRate = 1.1;
+        }
+        try { video.currentTime = 0; } catch { /* Metadata can still be settling. */ }
+        // Some embedded browsers leave play() pending until a decoded frame
+        // arrives. Do not let that promise hold the gameplay handoff hostage.
+        playbackStartTimer = window.setTimeout(() => finish(false), 1200);
+        void video.play().then(() => finish(true)).catch(() => finish(false));
+      };
+      const mediaFailed = () => {
+        video.removeEventListener('loadedmetadata', startPlayback);
+        finish(false);
+      };
+      video.addEventListener('error', mediaFailed, { once: true });
+      if (video.readyState >= HTMLMediaElement.HAVE_METADATA) startPlayback();
+      else {
+        video.addEventListener('loadedmetadata', startPlayback, { once: true });
+        // If the timeout elapses, leave the metadata listener alive so the
+        // animation can still begin during a slow level preparation.
+        metadataTimer = window.setTimeout(() => {
+          if (video.readyState >= HTMLMediaElement.HAVE_METADATA) startPlayback();
+          else finish(false);
+        }, 3000);
+      }
+    });
   }
 
   public setInGameLoadingProgress(loaded: number, total: number, asset?: string, phase = 'Cargando recursos'): void {
@@ -239,9 +379,10 @@ export class MainMenu {
       return;
     }
     const ratio = Math.max(0, Math.min(1, loaded / total));
+    this.inGameLoadingProgress = Math.max(this.inGameLoadingProgress, Math.round(ratio * 90));
     bar.classList.remove('is-indeterminate');
-    bar.style.width = `${Math.round(ratio * 100)}%`;
-    bar.parentElement?.parentElement?.setAttribute('aria-valuenow', `${Math.round(ratio * 100)}`);
+    bar.style.width = `${this.inGameLoadingProgress}%`;
+    bar.parentElement?.parentElement?.setAttribute('aria-valuenow', `${this.inGameLoadingProgress}`);
     label.textContent = asset ? `${phase}: ${this.friendlyAssetName(asset)}` : phase;
     count.textContent = `${loaded} de ${total} recursos`;
   }
@@ -260,6 +401,7 @@ export class MainMenu {
   }
 
   public async completeInGameLoading(): Promise<void> {
+    const loadingDeadline = this.inGameLoadingShownAt + 4500;
     const bar = document.getElementById('in-game-loading-progress');
     if (bar) {
       bar.classList.remove('is-indeterminate');
@@ -272,12 +414,59 @@ export class MainMenu {
     if (count) count.textContent = 'Recursos esenciales preparados';
     const screen = document.getElementById('in-game-loading');
     if (!screen) return;
+    const video = document.getElementById('in-game-loading-video') as HTMLVideoElement | null;
+    // The movie starts as soon as the loading screen appears, while assets
+    // prepare. Let that playback finish; restarting it here added another full
+    // four seconds after preparation and made fast devices wait unnecessarily.
+    const playbackStarted = await this.inGameLoadingVideoPlay;
+    if (video && !video.error && video.readyState >= HTMLMediaElement.HAVE_METADATA) {
+      video.loop = false;
+      if (!playbackStarted && video.paused && !video.ended) {
+        // Start playback opportunistically. Waiting on this promise can take
+        // tens of seconds on a slow decoder even though the level is playable.
+        void video.play().catch(() => { /* The poster remains as a visual fallback. */ });
+      }
+      if (!video.ended && !video.error && !video.paused) await new Promise<void>((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(fallback);
+          video.removeEventListener('ended', finish);
+          video.removeEventListener('error', finish);
+          resolve();
+        };
+        video.addEventListener('ended', finish, { once: true });
+        video.addEventListener('error', finish, { once: true });
+        // A damaged/unsupported media file must not strand the player here.
+        // The scene is already prepared before this method is called. Finish
+        // the loading veil by its wall-clock deadline even if decoding or a
+        // throttled tab makes the four-second clip advance more slowly.
+        const fallback = window.setTimeout(finish, Math.max(0, loadingDeadline - performance.now()));
+        if (video.ended || video.error) finish();
+      });
+    }
+    // Fade the moving scene and UI to a real black frame first, then lift that
+    // black overlay to reveal the already-rendered level cleanly.
+    screen.classList.add('is-fading-to-black');
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 320));
     await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
     screen.classList.remove('is-visible');
-    await new Promise<void>((resolve) => window.setTimeout(resolve, 280));
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 100));
     screen.classList.add('hidden');
+    screen.classList.remove('is-fading-to-black');
+    const loadingVisibleMs = performance.now() - this.inGameLoadingShownAt;
+    screen.dataset.loadingHiddenAt = String(performance.now());
+    console.info(`[LoadingPerf] Loading veil visible for ${loadingVisibleMs.toFixed(1)} ms.`);
     window.clearInterval(this.loadingTipTimer);
-    (document.getElementById('in-game-loading-video') as HTMLVideoElement | null)?.pause();
+    window.clearInterval(this.inGameLoadingProgressTimer);
+    const loadingVideo = document.getElementById('in-game-loading-video') as HTMLVideoElement | null;
+    if (loadingVideo) {
+      loadingVideo.pause();
+      loadingVideo.loop = false;
+    }
+    screen.classList.remove('has-playing-video');
+    this.inGameLoadingProgress = 100;
   }
 
   public failInGameLoading(message: string): void {
@@ -524,9 +713,27 @@ export class MainMenu {
     document.getElementById('btn-options')!.addEventListener('click', () => this.openDialog('options'));
     document.getElementById('btn-credits')!.addEventListener('click', () => this.openDialog('credits'));
     document.getElementById('btn-dialog-close')!.addEventListener('click', () => this.closeDialog());
-    document.getElementById('btn-level-selector-back')!.addEventListener('click', () => this.closeDialog());
-    document.getElementById('btn-level-1-select')!.addEventListener('click', () => {
-      this.closeDialog();
+    document.getElementById('btn-level-selector-back')!.addEventListener('click', () => this.closeLevelSelector());
+    const levelCards = document.getElementById('level-selector-cards')!;
+    levelCards.addEventListener('click', (event) => {
+      const card = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-level]');
+      if (!card) return;
+      const level = Number(card.dataset.level);
+      const save = getSaveSlots()[getActiveSaveSlot()] ?? getSaveSlots().find((entry) => entry !== null) ?? null;
+      const keys = progressionKeyCount(save);
+      const required = keysRequiredForLevel(level);
+      const status = document.getElementById('level-selector-status');
+      if (level > highestUnlockedLevel(keys)) {
+        if (status) status.textContent = `Nivel ${level} bloqueado: necesitas ${required} llaves; tienes ${keys}. Te faltan ${required - keys}.`;
+        this.callbacks.onSelect();
+        return;
+      }
+      if (level !== 1) {
+        if (status) status.textContent = `Nivel ${level} desbloqueado. Su escenario y arte se integrarán en una próxima actualización.`;
+        this.callbacks.onSelect();
+        return;
+      }
+      this.closeLevelSelector();
       this.openSaveSlots(this.hasValidSave() ? 'continue' : 'new');
     });
     document.getElementById('btn-credits-back')!.addEventListener('click', () => this.closeDialog());
@@ -597,7 +804,8 @@ export class MainMenu {
       }
     });
 
-    this.startVideo.addEventListener('ended', () => this.finishTransition());
+    this.startVideo.addEventListener('timeupdate', () => this.maybeFinishStartVideo());
+    this.startVideo.addEventListener('ended', () => this.beginStartVideoExit());
     this.startVideo.addEventListener('error', () => {
       if (this.state === 'StartingGame') {
         this.recoverStartTransition('No se pudo reproducir la transición. Reintenta para volver a cargar el vídeo.');
@@ -649,22 +857,138 @@ export class MainMenu {
   }
 
   /** Show the implemented level selection entry and route into the slot flow. */
-  public showLevelSelector(): void {
-    this.openDialog('options');
+  public showLevelSelector(animateDiscovery = false): void {
+    this.callbacks.onSelect();
+    this.dialog.classList.add('hidden');
     this.optionsContent.classList.add('hidden');
+    this.creditsContent.classList.add('hidden');
+    this.confirmContent.classList.add('hidden');
+    this.mainMenu.classList.add('hidden');
+    document.getElementById('start-screen')?.classList.add('hidden');
+    const backdrop = document.getElementById('cinematic-backdrop');
+    backdrop?.classList.add('hidden');
+    this.idleVideo.pause();
+    this.idleVideo.classList.remove('is-visible');
+    this.levelSelectorScreen?.remove();
+    const screen = document.createElement('section');
+    screen.id = 'campaign-level-screen';
+    screen.className = 'campaign-level-screen';
+    screen.setAttribute('aria-label', 'Selección de niveles');
+    screen.innerHTML = '<header class="campaign-level-heading"><span>REINO CELESTIAL</span><h1 id="campaign-level-title">Selección de nivel</h1><p>Descubre cada destino al reunir las llaves necesarias.</p></header>';
+    document.body.append(screen);
+    screen.append(this.levelSelectorContent);
+    this.levelSelectorContent.setAttribute('aria-labelledby', 'campaign-level-title');
+    this.levelSelectorScreen = screen;
     this.levelSelectorContent.classList.remove('hidden');
-    this.dialogTitle.textContent = 'Selector de niveles';
     const saves = getSaveSlots();
     const selected = saves[getActiveSaveSlot()] ?? saves.find((save) => save !== null) ?? null;
-    const progress = document.getElementById('level-selector-progress');
-    const action = document.getElementById('btn-level-1-select');
-    if (progress) progress.textContent = selected
-      ? `Progreso guardado · ${getSaveProgress(selected).levelPercent}%`
-      : 'Sin partida guardada';
-    if (action) action.setAttribute('aria-label', selected
-      ? 'Continuar Nivel 1 desde una partida guardada'
-      : 'Empezar una partida nueva en el Nivel 1');
-    this.levelSelectorContent.querySelector<HTMLButtonElement>('#btn-level-1-select')?.focus();
+    const cards = document.getElementById('level-selector-cards');
+    const status = document.getElementById('level-selector-status');
+    if (!cards) return;
+    cards.replaceChildren();
+    if (status) status.textContent = '';
+    const keys = progressionKeyCount(selected);
+    const unlockedThrough = highestUnlockedLevel(keys);
+    const completedLevels = new Set(selected?.completedLevelIds ?? []);
+    for (const [cardIndex, campaignLevel] of CAMPAIGN_CARDS.entries()) {
+      const level = campaignLevel.number;
+      const required = keysRequiredForLevel(level);
+      const unlocked = level <= unlockedThrough;
+      const available = campaignLevel.implemented;
+      const reveal = unlocked && this.callbacks.consumeLevelUnlockAnimation?.(level) === true;
+      const progress = level === 1 && selected ? getSaveProgress(selected).levelPercent : 0;
+      const card = document.createElement('button');
+      card.type = 'button';
+      card.id = level === 1 ? 'btn-level-1-select' : `btn-level-${level}-select`;
+      card.dataset.level = String(level);
+      card.className = `level-selector-card${unlocked ? ' is-unlocked' : ' is-locked'}${!available ? ' level-selector-coming-soon' : ''}${reveal ? ' is-unlock-reveal' : ''}`;
+      if (animateDiscovery) {
+        card.classList.add('is-campaign-arriving');
+        card.style.setProperty('--arrival-delay', `${cardIndex * 240}ms`);
+      }
+      card.disabled = !unlocked || !available;
+      card.setAttribute('aria-disabled', String(card.disabled));
+      card.setAttribute('aria-label', `Nivel ${level}: ${campaignLevel.name}. ${!unlocked ? `Bloqueado; requiere ${required} llaves` : available ? 'Disponible' : 'Próximamente'}.`);
+      const image = document.createElement('img');
+      image.src = `${import.meta.env.BASE_URL}${campaignLevel.image}?v=${__APP_VERSION__}`;
+      image.alt = '';
+      image.loading = level <= 4 ? 'eager' : 'lazy';
+      image.decoding = 'async';
+      image.fetchPriority = level <= 4 ? 'high' : 'low';
+      card.append(image);
+      if (!unlocked) card.insertAdjacentHTML('beforeend', '<span class="level-card-lock" aria-hidden="true">🔒</span>');
+      if (unlocked && !available) card.insertAdjacentHTML('beforeend', '<span class="level-card-upcoming">PRÓXIMAMENTE</span>');
+      const kicker = unlocked ? (available ? 'REINO CELESTIAL' : 'NUEVO DESTINO') : 'BLOQUEADO';
+      const detail = !unlocked
+        ? `Llaves: ${keys} / ${required} · te faltan ${required - keys}`
+        : available ? (selected ? 'Progreso del nivel' : 'Sin partida guardada') : 'Contenido en preparación';
+      card.insertAdjacentHTML('beforeend', `<span class="level-selector-card-kicker">${kicker}</span><strong>NIVEL ${level}</strong><span class="level-selector-card-name">${campaignLevel.name}</span><span class="level-card-progress">${progress}%</span><small>${detail}</small><span class="level-card-progress-label">PROGRESO DEL NIVEL</span>`);
+      cards.append(card);
+    }
+    const nextLevel = Math.min(CAMPAIGN_LEVEL_COUNT, unlockedThrough + 1);
+    const reward = this.levelSelectorContent.querySelector<HTMLElement>('.level-selector-reward');
+    if (reward) reward.textContent = isCampaignRewardComplete([...completedLevels])
+      ? 'RECOMPENSA DESBLOQUEADA · Emblema de la Ascensión Celestial'
+      : `RECOMPENSA SECRETA · Completa los ${CAMPAIGN_LEVEL_COUNT} niveles al 100% (${completedLevels.size}/${CAMPAIGN_LEVEL_COUNT}).`;
+    if (status) status.textContent = unlockedThrough >= CAMPAIGN_LEVEL_COUNT
+      ? `Los ${CAMPAIGN_LEVEL_COUNT} niveles están desbloqueados · ${keys} llaves de campaña`
+      : `Llaves de campaña: ${keys} · Siguiente nivel: ${nextLevel}, requiere ${keysRequiredForLevel(nextLevel)}`;
+    cards.querySelector<HTMLButtonElement>('#btn-level-1-select')?.focus();
+  }
+
+  private closeLevelSelector(): void {
+    this.levelSelectorContent.classList.add('hidden');
+    this.levelSelectorHome.append(this.levelSelectorContent);
+    this.levelSelectorContent.setAttribute('aria-labelledby', 'dialog-title');
+    this.levelSelectorScreen?.remove();
+    this.levelSelectorScreen = null;
+    this.mainMenu.classList.remove('hidden');
+    document.getElementById('start-screen')?.classList.remove('hidden');
+    const backdrop = document.getElementById('cinematic-backdrop');
+    backdrop?.classList.remove('hidden', 'is-ending');
+    backdrop?.classList.add('is-menu-idle');
+    this.loadOfficialMenuLogo();
+    this.setState('MenuIdle');
+    this.refreshContinueButton();
+    this.callbacks.onReturnToMenu?.();
+    this.idleVideo.currentTime = 0;
+    void this.idleVideo.play().then(() => this.idleVideo.classList.add('is-visible')).catch(() => this.idleVideo.classList.remove('is-visible'));
+    document.getElementById('btn-new-game')?.focus();
+  }
+  public showLevelUnlocked(level: number, keyCount: number): void {
+    document.getElementById('campaign-unlock-overlay')?.remove();
+    const overlay = document.createElement('section');
+    overlay.id = 'campaign-unlock-overlay';
+    overlay.className = 'campaign-unlock-overlay';
+    overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-modal', 'true');
+    overlay.setAttribute('aria-labelledby', 'campaign-unlock-title');
+    overlay.innerHTML = `<div class="campaign-unlock-card"><span>LLAVES CELESTIALES · ${keyCount}</span><h2 id="campaign-unlock-title">¡NUEVO NIVEL DESBLOQUEADO!</h2><strong>NIVEL ${level}</strong><p>El portal volcánico ya puede abrirse. Llega al puente de salida para elegir si continúas.</p><button type="button">SEGUIR EXPLORANDO</button></div>`;
+    const close = () => { overlay.remove(); document.removeEventListener('keydown', onKey, true); };
+    const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape' || event.key === 'Enter') { event.preventDefault(); event.stopImmediatePropagation(); close(); } };
+    overlay.querySelector('button')?.addEventListener('click', close);
+    document.addEventListener('keydown', onKey, true);
+    document.body.append(overlay);
+    overlay.querySelector<HTMLButtonElement>('button')?.focus();
+  }
+
+  public showCampaignRewardUnlocked(): void {
+    const completedLevelIds = getSaveSlots()[getActiveSaveSlot()]?.completedLevelIds ?? [];
+    if (!isCampaignRewardComplete(completedLevelIds)) return;
+    document.getElementById('campaign-unlock-overlay')?.remove();
+    const overlay = document.createElement('section');
+    overlay.id = 'campaign-unlock-overlay';
+    overlay.className = 'campaign-unlock-overlay';
+    overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-modal', 'true');
+    overlay.setAttribute('aria-labelledby', 'campaign-unlock-title');
+    overlay.innerHTML = `<div class="campaign-unlock-card campaign-reward-card"><span>CAMPAÑA COMPLETADA AL 100%</span><h2 id="campaign-unlock-title">¡RECOMPENSA DESBLOQUEADA!</h2><strong>EMBLEMA CELESTIAL</strong><p>Has completado los ${CAMPAIGN_LEVEL_COUNT} niveles al 100%. El Emblema de la Ascensión Celestial ya forma parte de tus logros.</p><button type="button">CONTINUAR</button></div>`;
+    const close = () => { overlay.remove(); document.removeEventListener('keydown', onKey, true); };
+    const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape' || event.key === 'Enter') { event.preventDefault(); event.stopImmediatePropagation(); close(); } };
+    overlay.querySelector('button')?.addEventListener('click', close);
+    document.addEventListener('keydown', onKey, true);
+    document.body.append(overlay);
+    overlay.querySelector<HTMLButtonElement>('button')?.focus();
   }
 
   private async prepareStartVideo(): Promise<void> {
@@ -720,9 +1044,15 @@ export class MainMenu {
 
   private async beginTransition(mode: StartMode, slotId = this.startSlotId): Promise<void> {
     if (this.transitionStarted) return;
+    if (mode === 'new') this.primeStoryMedia();
+    else this.primeLevelTransitionMedia();
     this.transitionStarted = true;
+    this.transitionFinishing = false;
+    this.startVideoExitStarted = false;
+    window.clearTimeout(this.startVideoExitWatchdog);
     this.startMode = mode;
     this.startSlotId = slotId;
+    if (mode === 'new') this.storyPlayed = false;
     this.setState('StartingGame');
     document.getElementById('cinematic-backdrop')?.classList.remove('is-menu-idle');
     this.callbacks.onBeginTransition(mode, slotId);
@@ -734,13 +1064,21 @@ export class MainMenu {
       await firstFrame;
       if (this.state !== 'StartingGame') return;
 
+      // The clip is short, but media `ended` is not reliable in every embedded
+      // browser. Start the iris close near its final frame and keep a watchdog
+      // so New Game can never remain trapped on the transition video.
+      const expectedDuration = Number.isFinite(this.startVideo.duration) && this.startVideo.duration > 0
+        ? this.startVideo.duration * 1000
+        : 8_000;
+      this.startVideoExitWatchdog = window.setTimeout(() => this.beginStartVideoExit(), Math.min(12_000, Math.max(6_000, expectedDuration + 2_000)));
+
       // Keep the levitating menu visible until a decoded start-video frame is presented.
       this.startVideo.classList.add('is-visible');
       this.mainMenu.classList.add('is-leaving');
       // Start preparing gameplay only after the first cinematic frame is on
       // screen. This overlaps level setup with the transition without delaying
       // video startup or starving its initial decode.
-      this.callbacks.onTransitionVideoReady?.();
+      this.callbacks.onTransitionVideoReady?.(mode);
       await Promise.all([
         this.waitForOpacityTransition(this.startVideo),
         this.waitForOpacityTransition(this.mainMenu)
@@ -749,6 +1087,61 @@ export class MainMenu {
     } catch {
       this.recoverStartTransition('El vídeo de inicio no pudo prepararse. Reintenta para volver a cargarlo.');
     }
+  }
+
+  private maybeFinishStartVideo(): void {
+    if (!this.transitionStarted || this.state !== 'StartingGame' || this.startVideoExitStarted) return;
+    const duration = this.startVideo.duration;
+    if (!Number.isFinite(duration) || duration <= 0) return;
+    if (duration - this.startVideo.currentTime <= Math.min(0.75, duration * 0.18)) this.beginStartVideoExit();
+  }
+
+  private beginStartVideoExit(): void {
+    if (this.startVideoExitStarted || !this.transitionStarted || this.state !== 'StartingGame') return;
+    this.startVideoExitStarted = true;
+    window.clearTimeout(this.startVideoExitWatchdog);
+    this.startVideo.pause();
+    void this.closeStoryIris(520).then(() => this.finishTransition());
+  }
+
+  private async closeStoryIris(durationMs: number): Promise<void> {
+    const overlay = document.createElement('div');
+    overlay.setAttribute('aria-hidden', 'true');
+    Object.assign(overlay.style, {
+      position: 'fixed', inset: '0', zIndex: '11001', pointerEvents: 'none', background: '#000',
+      WebkitMaskImage: '', maskImage: '',
+    });
+    document.body.append(overlay);
+    this.storyIrisOverlay = overlay;
+    await this.animateStoryIris(overlay, true, durationMs);
+  }
+
+  private async openStoryIris(): Promise<void> {
+    const overlay = this.storyIrisOverlay;
+    if (!overlay) return;
+    await this.animateStoryIris(overlay, false, 480);
+    overlay.remove();
+    if (this.storyIrisOverlay === overlay) this.storyIrisOverlay = null;
+  }
+
+  private async animateStoryIris(overlay: HTMLElement, closing: boolean, durationMs: number): Promise<void> {
+    const radius = () => Math.ceil(Math.hypot(window.innerWidth / 2, window.innerHeight / 2)) + 2;
+    const maxRadius = radius();
+    const startedAt = performance.now();
+    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const duration = reducedMotion ? 120 : durationMs;
+    await new Promise<void>((resolve) => {
+      const frame = (now: number) => {
+        const progress = Math.min(1, (now - startedAt) / duration);
+        const eased = progress * progress * (3 - 2 * progress);
+        const currentRadius = closing ? maxRadius * (1 - eased) : maxRadius * eased;
+        overlay.style.maskImage = `radial-gradient(circle at 50% 50%, transparent 0 ${currentRadius}px, #000 ${currentRadius + 1}px)`;
+        overlay.style.webkitMaskImage = overlay.style.maskImage;
+        if (progress < 1) requestAnimationFrame(frame);
+        else resolve();
+      };
+      requestAnimationFrame(frame);
+    });
   }
 
   private waitForVideoFrame(video: HTMLVideoElement): Promise<void> {
@@ -865,33 +1258,61 @@ export class MainMenu {
   }
 
   private async finishTransition(): Promise<void> {
-    if (!this.transitionStarted || this.state !== 'StartingGame') return;
+    if (!this.transitionStarted || this.state !== 'StartingGame' || this.transitionFinishing) return;
+    this.transitionFinishing = true;
+    if (this.startMode === 'new' && !this.storyPlayed) {
+      this.storyPlayed = true;
+      await this.playStoryPrologue();
+      await this.openStoryIris();
+      this.transitionFinishing = false;
+      if (this.state === 'StartingGame') await this.finishTransition();
+      return;
+    }
+    window.clearTimeout(this.startVideoExitWatchdog);
     this.transitionStarted = false;
     this.hideIntroSkip();
+    // Both start paths need a visible loading movie before level preparation
+    // begins. Only New Game plays the story; Continue resumes its saved slot.
     try {
       this.showInGameLoading();
+      this.startInGameLoadingAnimation();
+      await this.clearStartCinematicUnderLoading();
       await this.callbacks.onTransitionComplete(this.startMode, this.startSlotId);
     } catch (error) {
       console.error('[MainMenu] Could not enter gameplay after the transition:', error);
       this.failInGameLoading('No se pudo preparar la partida. Reintenta para volver a intentarlo.');
+      this.transitionFinishing = false;
       return;
     }
 
-    // The game scene is now prepared and the start cinematic still covers the
-    // frame. Remove every menu surface before uncovering gameplay so the logo,
-    // buttons, dialog or menu background can never flash over the first frame.
+    // Activate the gameplay RAF while the loading veil still covers the canvas.
+    // Otherwise the veil can disappear before the first world render, exposing
+    // the canvas' initial black buffer (especially on Continue and mobile GPUs).
+    this.setState('Playing');
+    try {
+      // Keep the loading veil until WebGL has actually submitted a world frame.
+      await this.callbacks.onGameplayFrameReady?.();
+    } catch (error) {
+      console.error('[MainMenu] Gameplay did not produce a visible frame:', error);
+      this.failInGameLoading('El mundo todavía no se dibujó. Reintenta para volver a cargar la partida.');
+      this.transitionFinishing = false;
+      return;
+    }
+    await this.completeInGameLoading();
+    this.transitionFinishing = false;
+  }
+
+  private async clearStartCinematicUnderLoading(): Promise<void> {
     this.mainMenu.classList.add('hidden');
     this.dialog.classList.add('hidden');
     document.getElementById('start-screen')?.classList.add('hidden');
-
     this.introVideo.pause();
     this.idleVideo.pause();
     this.introVideo.classList.remove('is-visible');
     this.idleVideo.classList.remove('is-visible');
     const backdrop = document.getElementById('cinematic-backdrop');
-    // First expose the already-rendered game beneath the transition frame while
-    // the branded loading video/logo still covers the screen. Only remove the
-    // loading overlay after the cinematic layer is gone, preventing a black gap.
+    // The loading movie is already visible above this layer, so the start
+    // cinematic can fade away without exposing a black frame or the menu.
     backdrop?.classList.add('is-ending');
     if (backdrop) backdrop.style.background = 'transparent';
     this.startVideo.classList.remove('is-visible');
@@ -899,8 +1320,325 @@ export class MainMenu {
     this.startVideo.pause();
     backdrop?.classList.add('hidden');
     backdrop?.classList.remove('is-ending');
-    await this.completeInGameLoading();
-    this.setState('Playing');
+  }
+
+  private async playStoryPrologue(): Promise<void> {
+    // The prologue gives the first level time to prepare while the player
+    // watches the pages, keeping the post-story loading handoff short.
+    this.callbacks.onIntroPrologueStart?.();
+    const base = import.meta.env.BASE_URL;
+    // Keep the opening concise and include Silvio's page as requested.
+    const storyPageNumbers = [1, 2, 3, 5];
+    const pages = storyPageNumbers.map((page) => `${base}assets/story/pagina${page}.png?v=${__APP_VERSION__}`);
+    await this.playStorySequence(pages, this.storyVoicePool, 'Cinematográfica de introducción');
+  }
+
+  /** Play the level 1 → 2 story through the same page, input, and audio
+   * controller as the four-page prologue. */
+  public async playLevel1ToLevel2Story(): Promise<void> {
+    if (this.storyOverlay) throw new Error('A story cinematic is already active.');
+    const base = import.meta.env.BASE_URL;
+    const folder = `${base}assets/story/level1-to-level2/`;
+    const imageFiles = ['Pagina_1_nivel2.png', 'Pagina_2_Nivel2.png', 'pagina_3_nivel2.png'];
+    const pages = imageFiles.map((file) => `${folder}${file}?v=${__APP_VERSION__}`);
+    if (!this.levelTransitionVoicePool.length) this.primeLevelTransitionMedia();
+    await this.callbacks.onNarrativeStart?.();
+    await this.playStorySequence(pages, this.levelTransitionVoicePool, 'Historia de transición del nivel 1 al nivel 2', 0.45);
+  }
+
+  private async playStorySequence(pages: string[], voicePool: HTMLAudioElement[], label: string, musicMix = 0.65): Promise<void> {
+    if (this.storyOverlay) return;
+    const base = import.meta.env.BASE_URL;
+    const decodedPages = new Map<number, Promise<void>>();
+    const preloadPage = (index: number): Promise<void> => {
+      const existing = decodedPages.get(index);
+      if (existing) return existing;
+      const promise = new Promise<void>((resolve, reject) => {
+        const pageImage = new Image();
+        pageImage.decoding = 'async';
+        const source = new URL(pages[index], document.baseURI);
+        const relativePath = source.pathname.replace(/^\/magic-academy-3d\//, '').replace(/^\/+/, '');
+        const candidates = [
+          source.href,
+          new URL(relativePath, document.baseURI).href,
+          new URL(`/magic-academy-3d/${relativePath}`, window.location.href).href,
+        ].filter((url, candidateIndex, all) => all.indexOf(url) === candidateIndex);
+        let candidateIndex = 0;
+        pageImage.onload = () => {
+          void pageImage.decode().then(() => {
+            pages[index] = pageImage.src;
+            resolve();
+          }).catch(() => {
+            if (pageImage.naturalWidth > 0) { pages[index] = pageImage.src; resolve(); }
+            else reject(new Error(`No se pudo decodificar ${pages[index]}`));
+          });
+        };
+        pageImage.onerror = () => {
+          candidateIndex++;
+          if (candidateIndex < candidates.length) pageImage.src = candidates[candidateIndex];
+          else reject(new Error(`No se pudo cargar ${pages[index]} desde ${candidates.join(' o ')}`));
+        };
+        pageImage.src = candidates[0];
+        if (pageImage.complete && pageImage.naturalWidth > 0) {
+          void pageImage.decode().then(() => { pages[index] = pageImage.src; resolve(); }).catch(() => { pages[index] = pageImage.src; resolve(); });
+        }
+      });
+      decodedPages.set(index, promise);
+      return promise;
+    };
+    // Create the story surface immediately. Waiting for page 1 to download
+    // here kept the black iris on screen on slow mobile connections.
+    void preloadPage(0).catch((error) => console.error('[Story] First page is loading on demand.', error));
+    const overlay = document.createElement('section');
+    overlay.className = 'story-prologue';
+    overlay.setAttribute('aria-label', label);
+    overlay.innerHTML = `<img class="story-prologue-page" alt="Página 1 de ${pages.length}"><button class="story-prologue-next" type="button" aria-label="Continuar a la página siguiente"></button><div class="story-prologue-controls"><span>ENTER · Continuar</span><button type="button" class="story-prologue-skip">ESC · Omitir</button></div>`;
+    document.body.append(overlay);
+    this.storyOverlay = overlay;
+    const image = overlay.querySelector<HTMLImageElement>('.story-prologue-page')!;
+    const next = overlay.querySelector<HTMLButtonElement>('.story-prologue-next')!;
+    const skip = overlay.querySelector<HTMLButtonElement>('.story-prologue-skip')!;
+    overlay.style.touchAction = 'manipulation';
+    const music = this.storyMusic ?? new Audio(`${base}assets/story/history_ost.mp3?v=${__APP_VERSION__}`);
+    this.storyMusic = music;
+    music.loop = true;
+    music.muted = false;
+    try { music.currentTime = 0; } catch { /* Metadata may still be arriving on a cold cache. */ }
+    music.volume = 0;
+    music.preload = 'auto';
+    void music.play().then(() => this.fadeStoryMusic(this.preferences.music * musicMix, 700)).catch((error) => console.warn('[Story] history_ost could not play after the start gesture:', error));
+    let page = 0;
+    let pageRenderToken = 0;
+    let finishingStory = false;
+    let narrativeReady = false;
+    const stopVoice = () => {
+      window.clearTimeout(this.storyTimer);
+      // A page change is a hard cut: never leave the previous narration
+      // playing while a mobile browser buffers the next clip.
+      for (const voice of [...this.storyVoicePool, ...this.levelTransitionVoicePool]) {
+        voice.pause();
+        voice.onended = null;
+        try { voice.currentTime = 0; } catch { /* Keep the decoded page clip cached. */ }
+      }
+      this.storyVoice = null;
+    };
+    const showPage = (index: number) => {
+      page = index;
+      const renderToken = ++pageRenderToken;
+      if (index + 1 < pages.length) void preloadPage(index + 1).catch((error) => console.error(`[Story] Next page ${index + 2} failed to preload.`, error));
+      image.classList.remove('is-visible');
+      image.src = pages[index];
+      void image.offsetWidth;
+      window.setTimeout(() => {
+        if (!this.storyOverlay || renderToken !== pageRenderToken) return;
+        image.src = pages[index];
+        image.alt = `Página ${index + 1} de ${pages.length}`;
+        requestAnimationFrame(() => {
+          if (!this.storyOverlay || renderToken !== pageRenderToken) return;
+          image.classList.add('is-visible');
+        });
+        const startNarration = () => {
+          if (!this.storyOverlay || renderToken !== pageRenderToken) return;
+          if (!narrativeReady) { requestAnimationFrame(startNarration); return; }
+          // Let the browser paint the page before starting either speech or
+          // its reading timer. This also waits for the opening iris to clear.
+          requestAnimationFrame(() => requestAnimationFrame(() => {
+          if (!this.storyOverlay || renderToken !== pageRenderToken) return;
+          const voice = voicePool[index];
+          if (!voice) {
+            this.storyTimer = window.setTimeout(() => advance(), 9000);
+            return;
+          }
+          this.storyVoice = voice;
+          voice.volume = 1;
+          voice.muted = false;
+          // Keep the narration at its authored speed. Some Chromium/Electron
+          // builds can report an early ended event after a stalled audio
+          // decode; the page must remain visible for the clip's full duration.
+          voice.defaultPlaybackRate = 1;
+          voice.playbackRate = 1;
+          const expectedVoiceDurationMs = () => Number.isFinite(voice.duration) && voice.duration > 0
+            ? voice.duration * 1000
+            : 22_000;
+          try { voice.currentTime = 0; } catch { /* The loaded page clip starts at its first decoded sample. */ }
+          let fallbackScheduled = false;
+          const scheduleFallback = () => {
+            if (fallbackScheduled) return;
+            fallbackScheduled = true;
+            this.storyTimer = window.setTimeout(() => advance(), Math.max(9000, expectedVoiceDurationMs()));
+          };
+          const voiceStartedAt = performance.now();
+          voice.onended = () => {
+            if (this.storyVoice !== voice || renderToken !== pageRenderToken) return;
+            // Do not let a premature media ended event silently remove a
+            // story page. Preserve its complete authored reading/narration
+            // window, with Enter still available to advance immediately.
+            const remainingNarrationMs = Math.max(0, expectedVoiceDurationMs() - (performance.now() - voiceStartedAt));
+            this.storyTimer = window.setTimeout(() => advance(), remainingNarrationMs + 800);
+          };
+          void (async () => {
+            if (voice.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) {
+              await new Promise<void>((resolve) => {
+                let settled = false;
+                const finish = () => { if (settled) return; settled = true; window.clearTimeout(timeout); voice.removeEventListener('canplay', finish); voice.removeEventListener('error', finish); resolve(); };
+                const timeout = window.setTimeout(finish, 5000);
+                voice.addEventListener('canplay', finish, { once: true });
+                voice.addEventListener('error', finish, { once: true });
+              });
+            }
+            if (!this.storyOverlay || this.storyVoice !== voice || renderToken !== pageRenderToken) return;
+            try {
+              await voice.play();
+            } catch (error) {
+              console.warn(`[Story] Narration page ${page + 1} could not start:`, error);
+              scheduleFallback();
+            }
+          })();
+          }));
+        };
+        const armImage = () => {
+          if (!this.storyOverlay || renderToken !== pageRenderToken) return;
+          image.alt = `Página ${index + 1} de ${pages.length}`;
+          image.classList.add('is-visible');
+          startNarration();
+        };
+        if (image.complete && image.naturalWidth > 0) armImage();
+        else {
+          image.addEventListener('load', armImage, { once: true });
+          image.addEventListener('error', () => {
+            if (this.storyOverlay && renderToken === pageRenderToken) {
+              console.error(`[Story] Page ${index + 1} image failed; skipping it instead of trapping the story.`);
+              if (index < pages.length - 1) advance(); else void finishStory();
+            }
+          }, { once: true });
+          // A broken mobile cache/request must not leave the narrative input
+          // locked forever. Continue after a short fallback, without audio.
+          this.storyTimer = window.setTimeout(() => {
+            if (this.storyOverlay && renderToken === pageRenderToken) {
+              image.classList.add('is-visible');
+              startNarration();
+            }
+          }, 1800);
+        }
+      }, 0);
+    };
+    const advance = () => {
+      if (!this.storyOverlay || finishingStory) return;
+      stopVoice();
+      if (page < pages.length - 1) {
+        const nextPage = page + 1;
+        // Keep preloading opportunistic. Input and narration never wait for
+        // network/decode completion on a phone.
+        void preloadPage(nextPage).catch((error) => console.warn(`[Story] Page ${nextPage + 1} is loading on demand.`, error));
+        showPage(nextPage);
+      }
+      else void finishStory();
+    };
+    const finishStory = async () => {
+      if (!this.storyOverlay || finishingStory) return;
+      finishingStory = true;
+      pageRenderToken++;
+      stopVoice();
+      overlay.classList.add('is-ending');
+      await this.fadeStoryMusic(0, 650);
+      music.pause();
+      try { music.currentTime = 0; } catch { /* Leave the primed soundtrack reusable for another new game. */ }
+      music.volume = 0;
+      music.muted = false;
+      voicePool.forEach((voice) => { voice.pause(); voice.onended = null; });
+      overlay.remove();
+      this.storyOverlay = null;
+      document.removeEventListener('keydown', onKey, true);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (!this.storyOverlay) return;
+      if (event.code === 'Enter' || event.code === 'ArrowRight') { event.preventDefault(); event.stopImmediatePropagation(); if (!event.repeat) advance(); }
+      if (event.code === 'Escape') { event.preventDefault(); event.stopImmediatePropagation(); void finishStory(); }
+    };
+    document.addEventListener('keydown', onKey, true);
+    next.addEventListener('click', advance);
+    skip.addEventListener('click', () => void finishStory());
+    image.addEventListener('click', (event) => { if (event.clientX > window.innerWidth * 0.68) advance(); });
+    showPage(0);
+    if (this.storyIrisOverlay) await this.openStoryIris();
+    await this.callbacks.onNarrativeStart?.();
+    narrativeReady = true;
+    await new Promise<void>((resolve) => {
+      const poll = window.setInterval(() => { if (!this.storyOverlay) { window.clearInterval(poll); resolve(); } }, 100);
+    });
+  }
+
+  /** Prime story audio during the new-game click, then keep decoded voice
+   * elements ready for page changes so MP3 startup latency cannot clip speech. */
+  private primeLevelTransitionMedia(): void {
+    if (this.levelTransitionAudioPrimed) return;
+    this.levelTransitionAudioPrimed = true;
+    const base = import.meta.env.BASE_URL;
+    this.primeStorySoundtrack();
+    for (let i = 1; i <= 3; i++) {
+      const voice = new Audio(`${base}assets/story/level1-to-level2/Pagina_${i}.mp3?v=${__APP_VERSION__}-normalized`);
+      voice.preload = 'auto';
+      voice.volume = 0.001;
+      voice.load();
+      this.levelTransitionVoicePool.push(voice);
+      // Prime playback during the menu's user gesture. The later cinematic
+      // starts after several awaits, beyond the browser's gesture window.
+      void voice.play().then(() => {
+        voice.pause();
+        try { voice.currentTime = 0; } catch { /* Metadata can still be loading. */ }
+        voice.volume = 1;
+      }).catch((error) => console.info(`[Story] Narration ${i} awaits the next gameplay gesture.`, error));
+    }
+  }
+
+  private primeStoryMedia(): void {
+    this.primeLevelTransitionMedia();
+    if (this.storyAudioPrimed) return;
+    this.storyAudioPrimed = true;
+    const base = import.meta.env.BASE_URL;
+    for (const page of [1, 2, 3, 5]) {
+      const voice = new Audio(`${base}assets/story/pagina${page}.mp3?v=${__APP_VERSION__}`);
+      voice.preload = 'auto';
+      voice.volume = 0.95;
+      voice.load();
+      this.storyVoicePool.push(voice);
+    }
+  }
+
+  private primeStorySoundtrack(): void {
+    if (this.storyMusic) return;
+    const base = import.meta.env.BASE_URL;
+    const music = new Audio(`${base}assets/story/history_ost.mp3?v=${__APP_VERSION__}`);
+    music.preload = 'auto';
+    music.loop = true;
+    music.volume = 0.005;
+    this.storyMusic = music;
+    music.load();
+    void music.play().then(() => {
+      music.pause();
+      try { music.currentTime = 0; } catch { /* Wait until metadata when story begins. */ }
+      music.volume = 0;
+    }).catch((error) => console.info('[Story] Soundtrack is being preloaded for the cinematic.', error));
+  }
+
+  private async fadeStoryMusic(target: number, duration: number): Promise<void> {
+    const music = this.storyMusic;
+    if (!music) return;
+    const token = ++this.storyMusicFadeToken;
+    const initial = music.volume;
+    const started = performance.now();
+    await new Promise<void>((resolve) => {
+      const step = (now: number) => {
+        if (this.storyMusic !== music || token !== this.storyMusicFadeToken) { resolve(); return; }
+        // Keep the interpolation inside the media element's [0, 1] range even
+        // if a platform supplies an rAF timestamp slightly before `started`.
+        const progress = Math.max(0, Math.min(1, (now - started) / Math.max(1, duration)));
+        const volume = initial + (target - initial) * progress;
+        music.volume = Number.isFinite(volume) ? Math.max(0, Math.min(1, volume)) : 0;
+        if (progress >= 1) resolve(); else requestAnimationFrame(step);
+      };
+      requestAnimationFrame(step);
+    });
   }
 
   private hasValidSave(): boolean {
@@ -922,6 +1660,7 @@ export class MainMenu {
   private openDialog(view: 'options' | 'credits' | 'confirm'): void {
     this.callbacks.onSelect();
     this.dialog.querySelector('.dialog-card')?.classList.toggle('credits-open', view === 'credits');
+    this.dialog.querySelector('.dialog-card')?.classList.remove('level-selector-open');
     this.optionsContent.classList.toggle('hidden', view !== 'options');
     this.creditsContent.classList.toggle('hidden', view !== 'credits');
     this.creditsActions.classList.toggle('hidden', view !== 'credits');
@@ -939,6 +1678,7 @@ export class MainMenu {
     this.dialog.classList.add('hidden');
     this.dialogError.classList.add('hidden');
     this.levelSelectorContent.classList.add('hidden');
+    this.dialog.querySelector('.dialog-card')?.classList.remove('level-selector-open');
     document.getElementById('btn-dialog-retry')?.classList.add('hidden');
     document.getElementById('btn-new-game')?.focus();
   }

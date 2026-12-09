@@ -1,5 +1,7 @@
 export type ControlModePreference = 'auto' | 'keyboard' | 'touch';
 
+declare const __WUKONG_DESKTOP__: boolean;
+
 const CONTROL_MODE_KEY = 'lisar_control_mode';
 
 export function getControlModePreference(): ControlModePreference {
@@ -12,6 +14,9 @@ export function getControlModePreference(): ControlModePreference {
 
 /** Resolve once per game session; viewport resize/orientation never changes control mode. */
 export function usesTouchControls(): boolean {
+  // Desktop bundles always keep the keyboard/mouse HUD visible, even on
+  // Windows laptops that also report a touch screen.
+  if (__WUKONG_DESKTOP__) return false;
   const preference = getControlModePreference();
   if (preference === 'touch') return true;
   if (preference === 'keyboard') return false;

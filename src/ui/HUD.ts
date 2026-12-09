@@ -158,6 +158,9 @@ export class HUD {
     this.screenFadeEl = document.getElementById('screen-fade')!;
     this.bossHealthPanelEl = document.getElementById('boss-health-panel')!;
     this.bossHealthFillEl = document.getElementById('boss-health-fill')!;
+    // Install the image's error/load handlers while gameplay is initializing,
+    // before a fast local request can fail. Keep the panel hidden until combat.
+    this.openBossHealthPanel();
     this.hideBossHealth();
 
     this.dialogueBubbleEl = document.getElementById('dialogue-bubble')!;
@@ -636,9 +639,31 @@ export class HUD {
 
   private openBossHealthPanel(): void {
     const frame = this.bossHealthPanelEl.querySelector<HTMLImageElement>('.boss-hud-frame');
-    if (frame && !frame.getAttribute('src')) {
-      const source = frame.dataset.src;
-      if (source) frame.src = source;
+    if (frame) {
+      const assetPath = 'assets/ui/boss_nezha-x_hud-transparent.png';
+      const candidates = Array.from(new Set([
+        new URL(`${import.meta.env.BASE_URL}${assetPath}?v=${__APP_VERSION__}`, window.location.href).href,
+        new URL(`./${assetPath}?v=${__APP_VERSION__}`, document.baseURI).href,
+        new URL(`/magic-academy-3d/${assetPath}?v=${__APP_VERSION__}`, window.location.href).href,
+      ]));
+      frame.alt = '';
+      frame.setAttribute('aria-hidden', 'true');
+      frame.dataset.assetUnavailable = '';
+      frame.onload = () => this.bossHealthPanelEl.classList.remove('boss-hud-fallback');
+      let candidateIndex = 0;
+      frame.onerror = () => {
+        candidateIndex++;
+        if (candidateIndex < candidates.length) frame!.src = candidates[candidateIndex];
+        else {
+          frame!.dataset.assetUnavailable = 'true';
+          frame!.removeAttribute('src');
+          this.bossHealthPanelEl.classList.add('boss-hud-fallback');
+        }
+      };
+      // Assign the base-aware URL only after the fallback handler is ready.
+      // A relative src in the static HTML can resolve outside the GitHub Pages
+      // project path, and fail before the runtime gets a chance to recover.
+      frame.src = candidates[candidateIndex];
     }
     this.bossHealthPanelEl.hidden = false;
     this.bossHealthPanelEl.classList.remove('hidden');

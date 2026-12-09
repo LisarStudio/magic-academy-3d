@@ -23,9 +23,13 @@ export interface SaveData {
   gekkoMissionState?: 'NOT_STARTED' | 'MISSION_ACTIVE' | 'MISSION_COMPLETE' | 'REWARD_GIVEN';
   checkpointId?: number;
   collectedKeys?: Record<string, boolean>;
+  progressionKeyIds?: string[];
+  completedLevelIds?: string[];
+  pendingLevelUnlocks?: number[];
   totalKeysCount?: number;
   curiosityHatchOpen?: boolean;
   curiosityChestOpen?: boolean;
+  curiosityCryptEntered?: boolean;
   collectedLifePickupIds?: string[];
   letterChallengeCompleted?: boolean;
   manekiNekoCollected?: boolean;

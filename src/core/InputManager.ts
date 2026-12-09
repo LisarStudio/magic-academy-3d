@@ -3,6 +3,7 @@ export class InputManager {
   public mouseDeltaX = 0;
   public mouseDeltaY = 0;
   public isPointerLocked = false;
+  private gameplayMouseLookEnabled = false;
   
   public onLeftClick: (() => void) | null = null;
   public onAttackPress: (() => void) | null = null;
@@ -33,6 +34,7 @@ export class InputManager {
   }
 
   public resetInputs(): void {
+    this.releaseLeftAttack();
     this.keys = {};
     this.interactionQueued = false;
     this.interactionFramePressed = false;
@@ -57,6 +59,12 @@ export class InputManager {
 
       this.keys[e.code] = true;
 
+      // A movement command should immediately release a damage flinch. Do
+      // this on the initial key edge only so key repeat cannot restart blends.
+      if (!e.repeat && ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'ShiftLeft', 'ShiftRight'].includes(e.code)) {
+        this.onPlayerCommand?.();
+      }
+
       if (e.code === 'Digit1' || e.code === 'Numpad1') {
         this.onPlayerCommand?.();
         this.onSelectSpell?.(0);
@@ -71,8 +79,10 @@ export class InputManager {
       }
 
       if (e.code === 'Space') {
-        this.onPlayerCommand?.();
-        if (this.onJumpPress) this.onJumpPress();
+        if (!e.repeat) {
+          this.onPlayerCommand?.();
+          if (this.onJumpPress) this.onJumpPress();
+        }
       }
 
       if (e.key === 'Control' || e.code === 'ControlLeft' || e.code === 'ControlRight') {
@@ -120,12 +130,27 @@ export class InputManager {
 
     document.addEventListener('pointerlockchange', () => {
       this.isPointerLocked = document.pointerLockElement === this.canvas;
+      if (!this.isPointerLocked) this.releaseLeftAttack();
+      this.updateGameplayCursor();
       if (this.onPointerLockChange) this.onPointerLockChange(this.isPointerLocked);
     });
+    document.addEventListener('pointerlockerror', () => {
+      this.isPointerLocked = false;
+      this.updateGameplayCursor();
+      console.warn('[InputManager] Pointer lock was denied; click inside gameplay to capture the mouse.');
+    });
+
+    // Reacquire relative mouse motion on a trusted gameplay click. Pointer
+    // lock keeps camera turning continuous even when the pointer reaches a
+    // window edge; the ordinary mousemove fallback cannot do that.
+    this.canvas.addEventListener('pointerdown', (event) => {
+      if (event.pointerType === 'mouse' && this.gameplayMouseLookEnabled && !this.isPointerLocked) {
+        this.requestPointerLock();
+      }
+    }, true);
 
     this.canvas.addEventListener('mousedown', (e) => {
       if (!this.isPointerLocked) {
-        this.requestPointerLock();
         return;
       }
 
@@ -137,23 +162,43 @@ export class InputManager {
     });
     window.addEventListener('mouseup', (e) => {
       if (e.button !== 0 || !this.leftAttackPointerDown) return;
-      this.leftAttackPointerDown = false;
-      this.onAttackRelease?.();
+      this.releaseLeftAttack();
     });
     window.addEventListener('blur', () => {
-      if (!this.leftAttackPointerDown) return;
-      this.leftAttackPointerDown = false;
-      this.onAttackRelease?.();
+      this.releaseLeftAttack();
     });
   }
 
+  private releaseLeftAttack(): void {
+    if (!this.leftAttackPointerDown) return;
+    this.leftAttackPointerDown = false;
+    this.onAttackRelease?.();
+  }
+
   public requestPointerLock(): void {
+    if (!this.gameplayMouseLookEnabled || this.isPointerLocked) return;
     try {
-      const lockPromise = this.canvas.requestPointerLock() as unknown;
-      if (lockPromise && typeof (lockPromise as Promise<void>).catch === 'function') {
-        (lockPromise as Promise<void>).catch(() => {});
-      }
-    } catch {}
+      const lockPromise = this.canvas.requestPointerLock() as Promise<void> | void;
+      void Promise.resolve(lockPromise).catch((error) => {
+        this.isPointerLocked = document.pointerLockElement === this.canvas;
+        this.updateGameplayCursor();
+        console.warn('[InputManager] Pointer capture was denied; click inside gameplay to retry.', error);
+      });
+    } catch (error) {
+      this.updateGameplayCursor();
+      console.warn('[InputManager] Could not capture the pointer.', error);
+    }
+  }
+
+  public setGameplayMouseLookEnabled(enabled: boolean): void {
+    this.gameplayMouseLookEnabled = enabled;
+    if (!enabled) this.exitPointerLock();
+    this.updateGameplayCursor();
+  }
+
+  private updateGameplayCursor(): void {
+    const desktopPointer = window.matchMedia('(pointer: fine)').matches;
+    document.documentElement.classList.toggle('gameplay-mouse-active', this.gameplayMouseLookEnabled && this.isPointerLocked && desktopPointer);
   }
 
   public exitPointerLock(): void {

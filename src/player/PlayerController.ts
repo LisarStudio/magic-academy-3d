@@ -22,6 +22,8 @@ const SPRINT_SPEED_SCALE = LOCOMOTION_SPEED_SCALE * 0.75;
 const HORIZONTAL_ACCELERATION = 96;
 const HORIZONTAL_BRAKING = 180;
 const DOUBLE_JUMP_DESCENT_GRAVITY = -30;
+const JUMP_BUFFER_SECONDS = 0.14;
+const COYOTE_TIME_SECONDS = 0.12;
 
 export class PlayerController {
   /** Pickups may extend the current stock; keep the cap centralized for balance tuning. */
@@ -40,19 +42,21 @@ export class PlayerController {
   /** Tracks the top of the current airborne arc so short jumps don't use the
    * supplied free-fall pose. That clip is reserved for genuinely high drops. */
   private airApexY = 0;
-  private doubleJumpPivot: THREE.Group | null = null;
-  private doubleJumpSpinning = false;
   private visualModelBasePosition = new THREE.Vector3();
   private dodgeCooldown = 0;
   private dodgeInvulnerability = 0;
   private readonly dodgeDirection = new THREE.Vector3();
   private damageFlinchRemaining = 0;
   private isDying = false;
+  /** Sticky input/physics lock while the no-lives decision is on screen. */
+  public isGameOverLocked = false;
   private snakeAlertRemaining = 0;
   private snakeAlertElapsed = 0;
   private snakeAlertSprite: THREE.Sprite | null = null;
   private defaultVisualRotationZ = 0;
   private footstepClock = 0;
+  private jumpBufferRemaining = 0;
+  private coyoteTimeRemaining = 0;
 
   public health = 100;
   public maxHealth = 100;
@@ -69,11 +73,17 @@ export class PlayerController {
   private sprintRegenDelay = 0;
   private sprintExhausted = false;
   private sprintingThisFrame = false;
+  /** True only while a staff swing or charge deliberately moves the weapon into the hand. */
+  private staffHandActive = false;
 
   public isControlsLocked = false;
   public isMovementLocked = false;
   private groundRaycaster = new THREE.Raycaster();
   private colliders: THREE.Object3D[] = [];
+  private colliderMeshes: Array<{ mesh: THREE.Mesh; bounds: THREE.Box3; worldMatrix: THREE.Matrix4 }> = [];
+  private colliderRaycastCandidates: THREE.Object3D[] = [];
+  private colliderRayBounds = new THREE.Box3();
+  private colliderRayEnd = new THREE.Vector3();
   private solidBlockerBounds: Array<{ mesh: THREE.Mesh; bounds: THREE.Box3 }> = [];
   private mountainSurfaceColliders: Array<{ mesh: THREE.InstancedMesh; bounds: THREE.Box3 }> = [];
   private readonly mountainRaycastCandidates: THREE.Object3D[] = [];
@@ -129,7 +139,6 @@ export class PlayerController {
   }
 
   public jumpCount = 0;
-  public doubleJumpSpinTimer = 0;
   public isAttacking = false;
   public isChargingStaff = false;
   
@@ -161,6 +170,7 @@ export class PlayerController {
 
   public unequipWeapon(): void {
     this.equippedWeapon = null;
+    this.staffHandActive = false;
     this.animationController.setArmed(false);
     if (this.staffBackMesh) this.staffBackMesh.visible = false;
     if (this.staffHandMesh) this.staffHandMesh.visible = false;
@@ -181,7 +191,7 @@ export class PlayerController {
     // The AssetManager returns a Group containing the actual playerModel as its first child
     this.visualModel = this.mesh.children.find(c => c.type === 'Group') || this.mesh.children[0] || this.mesh;
     this.defaultVisualRotationZ = this.visualModel.rotation.z;
-    this.createDoubleJumpPivot();
+    this.visualModelBasePosition.copy(this.visualModel.position);
     
     this.animationController = animationController;
     this.staffModelTemplate = staffModel;
@@ -203,57 +213,6 @@ export class PlayerController {
     this.setStaffVisibility(false);
   }
 
-  /**
-   * The imported character's visual root is placed at the feet. Wrap it in a
-   * pivot located at the rig's pelvis so the double-jump spin turns around the
-   * body's center instead of sweeping the whole character around the feet.
-   * The wrapper is neutral at rest, preserving the existing bind pose.
-   */
-  private createDoubleJumpPivot(): void {
-    const model = this.visualModel;
-    const parent = model.parent;
-    if (!parent || parent === model) {
-      this.visualModelBasePosition.copy(model.position);
-      return;
-    }
-
-    this.mesh.updateMatrixWorld(true);
-    const pivotInParent = new THREE.Vector3();
-    let hipsBone: THREE.Object3D | null = null;
-    this.mesh.traverse((object) => {
-      if (hipsBone || !(object as THREE.Bone).isBone) return;
-      if (/(hips|pelvis)/i.test(object.name)) hipsBone = object;
-    });
-
-    if (hipsBone) {
-      (hipsBone as THREE.Object3D).getWorldPosition(pivotInParent);
-      parent.worldToLocal(pivotInParent);
-    } else {
-      // Fallback for alternate rigs: use the vertical midpoint of the visible
-      // character bounds, converted into the visual root's parent space.
-      const bounds = new THREE.Box3().setFromObject(model);
-      const size = bounds.getSize(new THREE.Vector3());
-      pivotInParent.set(
-        (bounds.min.x + bounds.max.x) * 0.5,
-        bounds.min.y + size.y * 0.52,
-        (bounds.min.z + bounds.max.z) * 0.5
-      );
-      parent.worldToLocal(pivotInParent);
-    }
-
-    const originalPosition = model.position.clone();
-    const pivot = new THREE.Group();
-    pivot.name = 'wukong_double_jump_hip_pivot';
-    pivot.position.copy(pivotInParent);
-    parent.add(pivot);
-    parent.remove(model);
-    model.position.copy(originalPosition).sub(pivotInParent);
-    pivot.add(model);
-
-    this.doubleJumpPivot = pivot;
-    this.visualModelBasePosition.copy(model.position);
-  }
-
   public staffBackMesh: THREE.Group | null = null;
   public staffHandMesh: THREE.Group | null = null;
   private staffModelTemplate: THREE.Group | null = null;
@@ -269,13 +228,14 @@ export class PlayerController {
       authoredStaff.name = `${name}_baculo_glb`;
       authoredStaff.scale.multiplyScalar(scale);
       if (name === 'staff_on_back') {
-        // The source GLB contains nested transforms that leave its visible
-        // geometry offset from the scene origin even after normalization.
-        // Center this one carried copy once so the torso socket controls the
-        // actual staff, not just the GLB's displaced root node.
+        // The GLB's nested transforms offset the visible shaft from its root.
+        // Center this carried copy so the back socket positions the geometry,
+        // instead of leaving the staff floating across the chest.
         authoredStaff.updateWorldMatrix(true, true);
         const visibleBounds = new THREE.Box3().setFromObject(authoredStaff);
-        if (!visibleBounds.isEmpty()) authoredStaff.position.sub(visibleBounds.getCenter(new THREE.Vector3()));
+        if (!visibleBounds.isEmpty()) {
+          authoredStaff.position.sub(visibleBounds.getCenter(new THREE.Vector3()));
+        }
       }
       authoredStaff.traverse((object) => {
         const mesh = object as THREE.Mesh;
@@ -309,9 +269,8 @@ export class PlayerController {
 
     const def = WEAPON_DEFINITIONS.STAFF;
 
-    // Bind the back socket to the torso bone so it follows the rig during every
-    // animation. A visual-root offset is not equivalent: it drifts off the body
-    // as soon as the spine or shoulders move.
+    // Follow the torso bone so the carried staff stays on Wukong's back while
+    // the animated shoulders and spine move.
     const backBoneNames = def.backAttachment.boneNameSubstrings.map((name) => name.toLowerCase());
     const fallbackBackBoneNames = def.backAttachment.fallbackBoneNames.map((name) => name.toLowerCase());
     const bones: THREE.Object3D[] = [];
@@ -332,14 +291,15 @@ export class PlayerController {
         .find((bone): bone is THREE.Object3D => !!bone)
       ?? null;
     const handName = rightHandBone ? (rightHandBone as THREE.Object3D).name : 'root';
-    const backName = backBone?.name ?? 'visual-root fallback';
+    const backName = backBone?.name ?? 'visual root fallback';
     console.log(`[PlayerController] Binding staff sockets — Back: ${backName}, RightHand: ${handName}`);
 
-    // 3. Use a local socket on the spine. Inverse parent scale preserves the
-    // authored metre offsets and the normalized GLB size without frame updates.
-    // baculo.glb is normalized to 1.22 m at import. A 0.38 multiplier left
-    // only a 0.46 m fragment at Wukong's shoulder; retain its full length so
-    // the back mount spans the shoulders and lower back.
+    // 3. Calibrate the back socket against the torso bone once, then keep it
+    // on the player pivot. Parenting it to an animated bone/model root makes
+    // the staff swing across Wukong's front whenever a run/attack clip twists
+    // the spine or applies a root correction.
+    // Preserving the calibrated world transform keeps the established idle
+    // placement while preventing animation tracks from rotating the staff.
     const backStaff = this.createStaffVisual('staff_on_back', 0.82);
     backStaff.visible = false;
     this.staffBackMesh = backStaff;
@@ -353,23 +313,31 @@ export class PlayerController {
     backSocket.add(backStaff);
 
     this.mesh.updateMatrixWorld(true);
-    const fallbackScale = new THREE.Vector3();
+    const parentScale = new THREE.Vector3();
     const backParent = backBone ?? this.visualModel;
     backParent.updateWorldMatrix(true, false);
-    backParent.getWorldScale(fallbackScale);
+    this.mesh.updateWorldMatrix(true, false);
+    backParent.getWorldScale(parentScale);
     const safeParentScale = new THREE.Vector3(
-      Math.max(Math.abs(fallbackScale.x), 0.00001),
-      Math.max(Math.abs(fallbackScale.y), 0.00001),
-      Math.max(Math.abs(fallbackScale.z), 0.00001)
+      Math.max(Math.abs(parentScale.x), 0.00001),
+      Math.max(Math.abs(parentScale.y), 0.00001),
+      Math.max(Math.abs(parentScale.z), 0.00001)
     );
-    // The selected Mixamo bone is scaled to 0.004 with the imported rig. Keep
-    // the authored offset and diagonal rotation in that bone's local frame;
-    // converting a metre-space point through the scaled model root placed the
-    // socket near the feet even though the bone itself was at the shoulders.
     backSocket.position.copy(def.backAttachment.position).divide(safeParentScale);
     backSocket.rotation.copy(def.backAttachment.rotation);
     backSocket.scale.set(1 / safeParentScale.x, 1 / safeParentScale.y, 1 / safeParentScale.z);
     backParent.add(backSocket);
+    if (backParent !== this.mesh) {
+      backSocket.updateWorldMatrix(true, false);
+      const socketInPlayerSpace = new THREE.Matrix4()
+        .copy(this.mesh.matrixWorld)
+        .invert()
+        .multiply(backSocket.matrixWorld);
+      backParent.remove(backSocket);
+      this.mesh.add(backSocket);
+      socketInPlayerSpace.decompose(backSocket.position, backSocket.quaternion, backSocket.scale);
+      backSocket.updateMatrix();
+    }
 
     // 4. Create Staff Hand Mesh (firmly gripped in right hand for attacking)
     const handStaff = this.createStaffVisual('staff_in_hand', 0.82);
@@ -450,6 +418,50 @@ export class PlayerController {
     this.staffPickupProp.scale.set(1, 1, 1);
   }
 
+  /** Upload the already-loaded staff textures while the opening story covers
+   * gameplay, so first equipping it beside the chest does not upload them. */
+  public prewarmStaffTextures(renderer: THREE.WebGLRenderer): void {
+    if (!this.staffPickupProp) return;
+    const warmed = new Set<THREE.Texture>();
+    const textureProperties = ['map', 'emissiveMap', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'alphaMap', 'bumpMap'] as const;
+    this.staffPickupProp.traverse((object) => {
+      const mesh = object as THREE.Mesh;
+      if (!mesh.isMesh) return;
+      const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      for (const material of materials) {
+        for (const property of textureProperties) {
+          const texture = (material as THREE.MeshStandardMaterial)[property];
+          if (texture?.isTexture && !warmed.has(texture)) {
+            warmed.add(texture);
+            renderer.initTexture(texture);
+          }
+        }
+      }
+    });
+  }
+
+  /** Compile the staff's first visible material programs during the intro.
+   * Uploading textures alone does not prevent Three.js from compiling the
+   * material the first time the staff is shown beside the chest. */
+  public async prewarmStaffShaders(
+    renderer: THREE.WebGLRenderer,
+    camera: THREE.Camera,
+    targetScene: THREE.Scene
+  ): Promise<void> {
+    if (!this.staffPickupProp || typeof renderer.compileAsync !== 'function') return;
+    const warmScene = new THREE.Scene();
+    const warmProp = this.staffPickupProp.clone(true);
+    warmProp.visible = true;
+    warmScene.add(warmProp);
+    const startedAt = performance.now();
+    try {
+      await renderer.compileAsync(warmScene, camera, targetScene);
+      console.info(`[StaffPerf] Staff render programs ready in ${(performance.now() - startedAt).toFixed(1)} ms.`);
+    } finally {
+      warmScene.remove(warmProp);
+    }
+  }
+
   public useMana(amount: number): boolean {
     if (this.mana >= amount) {
       this.mana = Math.max(0, this.mana - amount);
@@ -475,6 +487,7 @@ export class PlayerController {
 
   public isInvulnerable = false;
   public onRespawn?: () => void;
+  public onAbyssRespawn?: () => THREE.Vector3 | void;
   public onLivesChange?: (lives: number) => void;
   public onGameOver?: () => void;
 
@@ -497,6 +510,7 @@ export class PlayerController {
     if (this.health <= 0) {
       this.lives = Math.max(0, this.lives - 1);
       this.onLivesChange?.(this.lives);
+      if (this.lives === 0) this.isGameOverLocked = true;
       this.isDying = true;
       this.isControlsLocked = true;
       this.isMovementLocked = true;
@@ -577,6 +591,20 @@ export class PlayerController {
     // camera boom. Keep them out of the broad ground/wall raycast tree so the
     // added perimeter safety does not make every player frame more expensive.
     this.colliders = colliders.filter((collider) => collider.userData.decorativeMountainBlocker !== true);
+    this.colliderMeshes.length = 0;
+    this.colliderRaycastCandidates.length = 0;
+    const includeRaycastMesh = (object: THREE.Object3D) => {
+      const mesh = object as THREE.Mesh;
+      if (!mesh.isMesh || !mesh.geometry) return;
+      if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
+      if (!mesh.geometry.boundingBox) return;
+      mesh.updateWorldMatrix(true, false);
+      this.colliderMeshes.push({
+        mesh,
+        bounds: mesh.geometry.boundingBox.clone().applyMatrix4(mesh.matrixWorld),
+        worldMatrix: mesh.matrixWorld.clone(),
+      });
+    };
     this.solidBlockerBounds = [];
     const includeBlocker = (object: THREE.Object3D) => {
       const name = (object.name || '').toLowerCase();
@@ -586,7 +614,30 @@ export class PlayerController {
         this.solidBlockerBounds.push({ mesh, bounds: new THREE.Box3().setFromObject(mesh) });
       }
     };
-    for (const collider of colliders) collider.traverse(includeBlocker);
+    for (const collider of this.colliders) {
+      collider.traverse(includeBlocker);
+      collider.traverse(includeRaycastMesh);
+    }
+  }
+
+  /** Raycast only collider meshes whose cached world bounds overlap this ray.
+   * Triangle tests stay unchanged; this removes repeated recursive scene walks. */
+  private intersectColliderMeshes(raycaster: THREE.Raycaster): THREE.Intersection[] {
+    const ray = raycaster.ray;
+    const far = Number.isFinite(raycaster.far) ? raycaster.far : 10_000;
+    this.colliderRayEnd.copy(ray.direction).multiplyScalar(far).add(ray.origin);
+    this.colliderRayBounds.makeEmpty().expandByPoint(ray.origin).expandByPoint(this.colliderRayEnd);
+    const candidates = this.colliderRaycastCandidates;
+    candidates.length = 0;
+    for (const entry of this.colliderMeshes) {
+      const { mesh, bounds, worldMatrix } = entry;
+      if (!worldMatrix.equals(mesh.matrixWorld)) {
+        worldMatrix.copy(mesh.matrixWorld);
+        bounds.copy(mesh.geometry.boundingBox!).applyMatrix4(mesh.matrixWorld);
+      }
+      if (bounds.intersectsBox(this.colliderRayBounds)) candidates.push(mesh);
+    }
+    return raycaster.intersectObjects(candidates, false);
   }
 
   /** Install the exact visible rock surfaces as movement-only colliders. They
@@ -721,15 +772,30 @@ export class PlayerController {
       this.animationController.update(animationDelta);
       return;
     }
+    if (this.isGameOverLocked) {
+      // The game-over modal can outlast the death one-shot. Keep both input
+      // and residual horizontal momentum frozen until Continue/Abandon.
+      this.isControlsLocked = true;
+      this.isMovementLocked = true;
+      this.velocity.set(0, 0, 0);
+      cameraController.setSprintIntensity(0, false);
+      this.animationController.update(animationDelta);
+      return;
+    }
     const wasGroundedAtFrameStart = this.isGrounded;
+    this.jumpBufferRemaining = Math.max(0, this.jumpBufferRemaining - delta);
+    this.coyoteTimeRemaining = wasGroundedAtFrameStart
+      ? COYOTE_TIME_SECONDS
+      : Math.max(0, this.coyoteTimeRemaining - delta);
     // ── Fail-Safe Control Recovery ──────────────────────────────────────────
     // If controls are locked but NO cinematic or pickup sequence is active, force-unlock!
     const level = (window as any).gameInstance?.level01;
     const isGameOver = (window as any).gameInstance?.isGameOver?.() === true;
+    const isExitSequence = (window as any).gameInstance?.isExitPromptActive?.() === true;
     const isCinematic = level?.isCinematicPlaying;
     const isOneShot = (this.animationController as any)?.isPlayingOneShot;
 
-    if (this.isControlsLocked && !isCinematic && !isOneShot && !isGameOver) {
+    if (this.isControlsLocked && !this.isGameOverLocked && !isCinematic && !isOneShot && !isGameOver && !isExitSequence) {
       console.warn('[PlayerController] 🔓 Safety Recovery: Clearing stuck control lock flag for gameplay!');
       this.isControlsLocked = false;
       this.isMovementLocked = false;
@@ -767,15 +833,31 @@ export class PlayerController {
       if (!this.animationController.isArmed) {
         this.animationController.setArmed(true);
       }
-      if (this.isAttacking || this.isChargingStaff) {
+      // Keep the carried weapon on the back while Wukong is moving. A touch
+      // attack can remain held while the other thumb moves the stick; showing
+      // the hand socket in that case makes the staff look permanently carried
+      // in front of his torso. Releasing the charge still switches to the hand
+      // for the actual swing below.
+      const locomotionInputActive = input.moveForward || input.moveBackward || input.moveLeft || input.moveRight ||
+        Math.hypot(input.touchAnalogX, input.touchAnalogZ) > 0.15 ||
+        Math.hypot(this.velocity.x, this.velocity.z) > 0.5;
+      // The hand socket is only for the actual staff swing. Showing it while
+      // charging (or while mobile touch inputs overlap) leaves the staff
+      // upright in front of Wukong like in the reported screenshot. Keep the
+      // equipped staff on the back for idle, charge, and locomotion poses.
+      const staffActionOwnsHand = !locomotionInputActive && (
+        (this.isAttacking && this.animationController.isStaffSwingPlaying())
+      );
+      if (this.staffHandActive && staffActionOwnsHand) {
         if (this.staffBackMesh && this.staffBackMesh.visible) this.staffBackMesh.visible = false;
         if (this.staffHandMesh && !this.staffHandMesh.visible) this.staffHandMesh.visible = true;
       } else {
         if (this.staffHandMesh && this.staffHandMesh.visible) this.staffHandMesh.visible = false;
+        if (!staffActionOwnsHand) this.staffHandActive = false;
         // An equipped staff remains visible on Wukong's back at every camera
         // distance. Hiding it based on camera distance made it disappear in
         // overview shots and on some desktop/mobile camera framings.
-        const backStaffShouldShow = !this.isAttacking && !this.isChargingStaff;
+        const backStaffShouldShow = !staffActionOwnsHand;
         if (this.staffBackMesh && this.staffBackMesh.visible !== backStaffShouldShow) {
           this.staffBackMesh.visible = backStaffShouldShow;
         }
@@ -819,7 +901,7 @@ export class PlayerController {
     PlayerController.TEMP_GROUND_ORIGIN.copy(this.mesh.position).add(PlayerController.RAY_OFFSET);
     this.groundRaycaster.set(PlayerController.TEMP_GROUND_ORIGIN, PlayerController.DOWN_DIR);
     this.groundRaycaster.far = 4.8;
-    const rawGroundHits = this.groundRaycaster.intersectObjects(this.colliders, true);
+    const rawGroundHits = this.intersectColliderMeshes(this.groundRaycaster);
     const isInCrypt = level?.isPlayerInsideCuriosityCrypt?.() === true;
 
     let validGroundHit: THREE.Intersection | null = null;
@@ -878,9 +960,7 @@ export class PlayerController {
       const dangerousFall = prevVelY < -12.0;
 
       this.jumpCount = 0;
-      this.doubleJumpSpinning = false;
-      this.doubleJumpSpinTimer = 0;
-      if (this.doubleJumpPivot) this.doubleJumpPivot.rotation.x = 0;
+      this.coyoteTimeRemaining = COYOTE_TIME_SECONDS;
 
       if (dangerousFall) {
         this.triggerHardLanding();
@@ -893,9 +973,7 @@ export class PlayerController {
       this.velocity.y = 0;
       this.isGrounded = true;
       this.jumpCount = 0;
-      this.doubleJumpSpinning = false;
-      if (this.doubleJumpPivot) this.doubleJumpPivot.rotation.x = 0;
-      this.doubleJumpSpinTimer = 0;
+      this.coyoteTimeRemaining = COYOTE_TIME_SECONDS;
       this.airApexY = floorY;
     } else {
       this.isGrounded = false;
@@ -907,34 +985,35 @@ export class PlayerController {
       this.velocity.y += (descendingAfterDoubleJump ? DOUBLE_JUMP_DESCENT_GRAVITY : this.gravity) * delta;
     }
 
-    // Bind dynamic onJumpPress
+    // Buffer a fresh jump edge so a press just before landing is honored, and
+    // retain a short coyote window when walking off a ledge.
     if (!input.onJumpPress) {
       input.onJumpPress = () => {
         if (this.isControlsLocked || this.isMovementLocked) return;
-        const audioManager = (window as any).gameInstance?.audioManager;
+        this.jumpBufferRemaining = JUMP_BUFFER_SECONDS;
+      };
+    }
 
-        if (this.isGrounded) {
-          this.doubleJumpSpinning = false;
+    if (this.jumpBufferRemaining > 0 && !this.isControlsLocked && !this.isMovementLocked) {
+      const audioManager = (window as any).gameInstance?.audioManager;
+      if (this.jumpCount === 0 && (this.isGrounded || this.coyoteTimeRemaining > 0)) {
           this.velocity.y = this.jumpForce;
           this.isGrounded = false;
           this.airApexY = this.mesh.position.y;
           this.jumpCount = 1;
+          this.coyoteTimeRemaining = 0;
+          this.jumpBufferRemaining = 0;
           this.animationController.playState('Jump');
           if (audioManager) audioManager.playJumpGrunt();
-        } else if (this.jumpCount === 1) {
+      } else if (!this.isGrounded && this.jumpCount === 1) {
           this.velocity.y = this.jumpForce * 0.95;
           this.airApexY = this.mesh.position.y;
           this.jumpCount = 2;
-          this.doubleJumpSpinning = true;
-          this.doubleJumpSpinTimer = 0.4;
-          if (!this.hasStaff) {
-            this.animationController.playState('Wukong_NoWood_DoubleJump' as any);
-          } else {
-            this.animationController.playState('Jump');
-          }
+          this.jumpBufferRemaining = 0;
+          if (this.hasStaff) this.animationController.playState('Jump', 0.08);
+          else this.animationController.playDoubleJump();
           if (audioManager) audioManager.playJumpGrunt();
-        }
-      };
+      }
     }
 
     // 2. Movement Direction relative to Camera
@@ -1048,7 +1127,12 @@ export class PlayerController {
         mountainCandidates.push(entry.mesh);
       }
 
-      const rawWallHits = this.colliders.length > 0 ? this.wallRaycaster.intersectObjects(this.colliders, true) : [];
+      // The collider list is flattened and spatially filtered when it is
+      // installed. Reuse that broad phase here instead of recursively walking
+      // every level collider on every movement frame.
+      const rawWallHits = this.colliderMeshes.length > 0
+        ? this.intersectColliderMeshes(this.wallRaycaster)
+        : [];
       let wallHit = rawWallHits.find((hit) => !isPlayerChild(hit.object) && !isCollisionDisabled(hit.object));
       if (mountainCandidates.length > 0) {
         // Sweep the character's occupied width and height against the real
@@ -1103,7 +1187,7 @@ export class PlayerController {
           ahead.y += 0.62;
           this.groundRaycaster.set(ahead, PlayerController.DOWN_DIR);
           this.groundRaycaster.far = 1.12;
-          const support = this.groundRaycaster.intersectObjects(this.colliders, true)
+          const support = this.intersectColliderMeshes(this.groundRaycaster)
             .find((hit) => {
               if (isPlayerChild(hit.object) || isCollisionDisabled(hit.object) || !hit.face) return false;
               const normal = hit.face.normal.clone().transformDirection(hit.object.matrixWorld);
@@ -1271,7 +1355,7 @@ export class PlayerController {
         PlayerController.TEMP_GROUND_ORIGIN.copy(this.mesh.position).add(PlayerController.RAY_OFFSET);
         this.groundRaycaster.set(PlayerController.TEMP_GROUND_ORIGIN, PlayerController.DOWN_DIR);
         this.groundRaycaster.far = 4.8;
-        const rawSnapHits = this.groundRaycaster.intersectObjects(this.colliders, true);
+        const rawSnapHits = this.intersectColliderMeshes(this.groundRaycaster);
         for (const hit of rawSnapHits) {
           if (isPlayerChild(hit.object) || isCollisionDisabled(hit.object) || !hit.face) continue;
           const norm = hit.face.normal.clone().transformDirection(hit.object.matrixWorld);
@@ -1343,7 +1427,7 @@ export class PlayerController {
         for (const dir of checkDirs) {
           this.wallRaycaster.set(rayOrigin, dir);
           this.wallRaycaster.far = this.PLAYER_RADIUS;
-          const hits = this.wallRaycaster.intersectObjects(this.colliders, true);
+          const hits = this.intersectColliderMeshes(this.wallRaycaster);
 
           const hit = hits.find((candidate) => !isCollisionDisabled(candidate.object));
           if (hit && hit.distance < this.PLAYER_RADIUS) {
@@ -1385,17 +1469,7 @@ export class PlayerController {
     // slow, hunched free-fall animation at the apex.
     const highFall = this.velocity.y < -8.0 && this.airApexY - this.mesh.position.y > 2.0;
     if (!this.isGrounded && !this.isAttacking && highFall) {
-      this.doubleJumpSpinning = false;
-      this.doubleJumpSpinTimer = 0;
-      if (this.doubleJumpPivot) this.doubleJumpPivot.rotation.x = 0;
       this.animationController.playState('Fall', 0.12);
-    } else if (!this.isGrounded && this.doubleJumpSpinning) {
-      // Keep the double-jump spin going through a normal descent. A severe fall
-      // above ends it and hands animation control to the existing fall clip.
-      const spinRate = (Math.PI * 2) / 0.4;
-      if (this.doubleJumpPivot) this.doubleJumpPivot.rotation.x =
-        (this.doubleJumpPivot.rotation.x + spinRate * delta) % (Math.PI * 2);
-      this.doubleJumpSpinTimer = Math.max(0, this.doubleJumpSpinTimer - delta);
     } else if (this.isGrounded && !this.isAttacking) {
       const actualHorizontalSpeed = Math.hypot(this.velocity.x, this.velocity.z);
       // Animate the short, controlled deceleration too. Selecting Idle from
@@ -1456,12 +1530,22 @@ export class PlayerController {
   public beginStaffCharge(): void {
     if (!this.hasStaff || !this.staffEquipped) return;
     this.isChargingStaff = true;
-    this.attachStaffToHand();
+    // Charging is a wind-up, not the swing itself. Keep the equipped staff on
+    // its back socket until Game starts the actual staff attack animation;
+    // mounting it to the hand here made it appear in front during movement.
+    // Explicitly restore the back socket too, so an interrupted prior swing
+    // cannot leave the hand copy visible when the next charge begins.
+    this.attachStaffToBack();
     this.attackAura.beginCharge();
   }
 
   public endStaffCharge(): void {
     this.isChargingStaff = false;
+    // Charging is not a finished swing. Return the weapon to its back socket
+    // immediately; Game switches it back to the hand only if a real attack
+    // animation starts on this same input release. This prevents a released,
+    // cancelled, or interrupted mobile touch from leaving the staff in front.
+    this.attachStaffToBack();
   }
 
   public stopAttackAura(): void {
@@ -1472,29 +1556,27 @@ export class PlayerController {
   private respawnFromAbyss(): void {
     if (this.isRespawning) return;
     this.isRespawning = true;
-    this.isMovementLocked = true;
-    
-    // Take fall damage
-    this.takeDamage(20);
-
+    this.isControlsLocked = this.isMovementLocked = true;
+    this.velocity.set(0, 0, 0);
     const hud = (window as any).gameInstance?.hud;
-    hud?.fadeScreenOut(500).then(() => {
-      // Respawn at a safe point (e.g. origin or a predefined safe spot)
-      // For now, we will just place them near the start of the level
-      this.mesh.position.set(0, 0, 0);
+    void (hud?.fadeScreenOut(140) ?? Promise.resolve()).then(() => {
+      const checkpoint = this.onAbyssRespawn?.();
+      if (checkpoint) this.mesh.position.copy(checkpoint);
+      else this.mesh.position.set(0, 0.2, 10);
       this.velocity.set(0, 0, 0);
-      
-      setTimeout(() => {
-        hud?.fadeScreenIn(500).then(() => {
-          this.isMovementLocked = false;
-          this.isRespawning = false;
-        });
-      }, 500);
+      this.health = Math.max(1, this.health - 20);
+      this.onHealthChange?.(this.health, this.maxHealth);
+      this.forceIdle();
+      return hud?.fadeScreenIn(180) ?? Promise.resolve();
+    }).finally(() => {
+      this.isControlsLocked = this.isMovementLocked = false;
+      this.isRespawning = false;
     });
   }
 
   public attachStaffToHand(): void {
     if (!this.hasStaff) return;
+    this.staffHandActive = true;
     if (this.staffBackMesh) this.staffBackMesh.visible = false;
     if (this.staffHandMesh) {
       this.staffHandMesh.visible = true;
@@ -1503,6 +1585,7 @@ export class PlayerController {
   }
 
   public attachStaffToBack(): void {
+    this.staffHandActive = false;
     if (!this.hasStaff) return;
     this.attackAura.stop();
     if (this.staffHandMesh) this.staffHandMesh.visible = false;

@@ -9,6 +9,24 @@ export function isLowPowerDevice(): boolean {
   return limitedMemory || limitedCpu;
 }
 
+/** Detect common integrated adapters when the runtime exposes the WebGL name. */
+export function isIntegratedGraphicsAdapter(gl: WebGLRenderingContext | WebGL2RenderingContext): boolean {
+  try {
+    const debugInfo = gl.getExtension('WEBGL_debug_renderer_info') as { UNMASKED_RENDERER_WEBGL: number } | null;
+    // Browsers can hide the adapter string for privacy. Treat an unknown
+    // adapter conservatively: desktop integrated GPUs and software renderers
+    // otherwise start with MSAA and dynamic shadows enabled, then hitch while
+    // the adaptive controller waits to detect the first slow frames.
+    if (!debugInfo) return true;
+    const rendererName = String(gl.getParameter(debugInfo.UNMASKED_RENDERER_WEBGL) ?? '');
+    if (!rendererName) return true;
+    if (/SwiftShader|llvmpipe|softwar(?:e|e rasterizer)|basic render driver/i.test(rendererName)) return true;
+    return /Radeon\s*\(TM\)\s*Graphics|Radeon\s+Graphics|Intel.*(?:UHD|Iris|Arc\s+Graphics)|Apple\s+M\d+/i.test(rendererName);
+  } catch {
+    return true;
+  }
+}
+
 /** Device class is still useful for fixed-cost effects such as MSAA and shadows. */
 export function isMobileDevice(): boolean {
   const nav = navigator as Navigator & { userAgent?: string };
@@ -25,9 +43,15 @@ export function renderPixelRatio(quality = 1): number {
   // nested 0.9 floors effectively ignored adaptive resolution on mobile.
   const lowPower = isLowPowerDevice();
   const mobile = isMobileDevice();
-  const cap = mobile ? (lowPower ? 1.25 : 1.5) : (lowPower ? 1 : 1.5);
+  // Treat mobile framebuffer cost as a first-frame budget, not something the
+  // adaptive controller can only reduce after the player already sees stutter.
+  // CSS still lays out controls at native resolution; the 3D scene uses a
+  // modestly lower pixel density that can recover on devices with headroom.
+  const cap = mobile ? 1 : (lowPower ? 1 : 1.5);
   const deviceRatio = Math.min(window.devicePixelRatio || 1, cap);
-  const minimumPixelRatio = mobile ? 0.9 : 0.65;
+  // Let the adaptive controller spend GPU fill-rate when a phone misses its
+  // frame budget. DOM/HUD controls remain at CSS resolution and stay sharp.
+  const minimumPixelRatio = mobile ? 0.6 : 0.65;
   const qualityScale = clampRenderQuality(quality);
   return Math.min(cap, Math.max(minimumPixelRatio, deviceRatio * qualityScale));
 }

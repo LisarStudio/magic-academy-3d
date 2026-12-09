@@ -23,8 +23,16 @@ const buildManifest = {
   dirtyWorkingTree: dirtyTree,
 };
 
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
   base: '/magic-academy-3d/', // Necesario para GitHub Pages
+  server: {
+    // Local build outputs and QA captures live beside the project sources.
+    // Watching their copied FBX/GLB trees exhausts Windows file watchers and
+    // can crash Vite during a build while leaving the game itself unaffected.
+    watch: {
+      ignored: ['**/node_modules/**', '**/.git/**', '**/dist*/**', '**/release/**', '**/scratch/**', '**/evidence/**'],
+    },
+  },
   build: {
     rollupOptions: {
       output: {
@@ -38,6 +46,7 @@ export default defineConfig({
     }
   },
   define: {
+    __WUKONG_DESKTOP__: JSON.stringify(mode === 'desktop'),
     __APP_VERSION__: JSON.stringify(cacheVersion),
     __BUILD_COMMIT__: JSON.stringify(commit),
     __BUILD_ID__: JSON.stringify(buildId),
@@ -50,4 +59,4 @@ export default defineConfig({
       this.emitFile({ type: 'asset', fileName: 'version.json', source: JSON.stringify(buildManifest, null, 2) + '\n' });
     },
   }],
-});
+}));

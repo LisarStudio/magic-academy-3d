@@ -10,7 +10,6 @@ export class AudioManager {
   private readonly musicUrls = new Map<keyof typeof this.musicPaths, string>();
   private musicPreparation: Promise<void> | null = null;
   private gameplayMusicPreparation: Promise<void> | null = null;
-  private bossMusicPreparation: Promise<void> | null = null;
   private silvioMusicPreparation: Promise<void> | null = null;
   private musicPrepared = false;
   private readonly preparedGameplayTracks = new Set<'intro' | 'gameplayB'>();
@@ -162,6 +161,13 @@ export class AudioManager {
     }
   }
 
+  /** Fade out the menu track before the narrated new-game prologue starts. */
+  public async fadeOutForNarrative(): Promise<void> {
+    await this.fadeMusicTo(0, 650);
+    this.bgmAudio.pause();
+    this.musicMode = null;
+  }
+
   private playNextGameplayTrack(): void {
     if (this.musicMode !== 'gameplay') return;
     const nextTrack = this.pickGameplayTrack(this.currentMusicTrack === 'intro' ? 'intro' : 'gameplayB');
@@ -194,33 +200,32 @@ export class AudioManager {
   }
 
   public async startBossMusic(): Promise<void> {
-    if (!this.musicPrepared || this.musicMode === 'boss') return;
+    if (this.musicMode === 'boss') return;
     if (this.musicMode === 'gameplay' && (this.currentMusicTrack === 'intro' || this.currentMusicTrack === 'gameplayB')) {
       this.returnTrack = this.currentMusicTrack;
       this.returnTrackTime = this.bgmAudio.currentTime;
     }
     this.musicMode = 'boss';
-    try {
-      await this.prepareBossMusicAsset();
-    } catch (error) {
-      if (this.musicMode === 'boss') this.musicMode = 'gameplay';
-      console.warn('[AudioManager] Crab theme could not be prepared.', error);
-      return;
-    }
-    if (this.musicMode !== 'boss') return;
-    await this.fadeMusicTo(0, 520);
-    if (this.musicMode !== 'boss') return;
-    this.setMusicSource('crabBoss');
-    this.bgmAudio.loop = true;
+    // Swap tracks immediately when the encounter starts. Waiting for an
+    // animation-frame fade before calling play() can lose the browser's audio
+    // activation and leave the gameplay track playing throughout the intro.
+    this.musicFadeId++;
     this.musicGain = 0;
     this.applyMusicVolume();
+    this.setMusicSource('crabBoss');
+    this.bgmAudio.loop = true;
+    const fadeIn = this.fadeMusicTo(1, 450);
     try {
-      await this.bgmAudio.play();
-      if (this.musicMode === 'boss') await this.fadeMusicTo(1, 650);
+      const playback = this.bgmAudio.play();
+      await playback;
+      if (this.musicMode === 'boss') await fadeIn;
     } catch (error) {
-      console.warn('[AudioManager] Crab music playback failed:', error);
-      this.musicMode = 'gameplay';
-      this.restoreGameplayMusic();
+      // Autoplay can be denied when the encounter begins from a proximity
+      // trigger. Keep the boss track selected; the existing pointer/touch
+      // unlock handler retries this same audio element on the next gesture.
+      this.musicGain = 1;
+      this.applyMusicVolume();
+      console.info('[AudioManager] Boss music awaits an audio-unlocking gesture:', error);
     }
   }
 
@@ -314,7 +319,10 @@ export class AudioManager {
     await new Promise<void>((resolve) => {
       const step = (now: number) => {
         if (id !== this.musicFadeId) { resolve(); return; }
-        const t = Math.min(1, (now - startedAt) / durationMs);
+        // requestAnimationFrame timestamps may be slightly behind the fade's
+        // performance.now() origin on some runtimes. Clamp both ends so a fade
+        // can never briefly write a negative HTMLMediaElement volume.
+        const t = Math.max(0, Math.min(1, (now - startedAt) / Math.max(1, durationMs)));
         const eased = t * t * (3 - 2 * t);
         this.musicGain = from + (target - from) * eased;
         this.applyMusicVolume();
@@ -326,7 +334,8 @@ export class AudioManager {
   }
 
   private applyMusicVolume(): void {
-    this.bgmAudio.volume = this.musicVolume * this.masterVolume * this.musicGain;
+    const volume = this.musicVolume * this.masterVolume * this.musicGain;
+    this.bgmAudio.volume = Number.isFinite(volume) ? Math.max(0, Math.min(1, volume)) : 0;
   }
 
   private async fetchMusicAsset(url: string): Promise<Response> {
@@ -337,26 +346,6 @@ export class AudioManager {
     } finally {
       window.clearTimeout(timeoutId);
     }
-  }
-
-  private prepareBossMusicAsset(): Promise<void> {
-    if (this.musicUrls.has('crabBoss')) return Promise.resolve();
-    if (this.bossMusicPreparation) return this.bossMusicPreparation;
-    const base = import.meta.env.BASE_URL;
-    this.bossMusicPreparation = this.fetchMusicAsset(`${base}${this.musicPaths.crabBoss}`)
-      .then(async (response) => {
-        if (!response.ok) throw new Error(`Could not load crab music (${response.status}).`);
-        const url = URL.createObjectURL(await response.blob());
-        this.musicUrls.set('crabBoss', url);
-      })
-      .catch((error: unknown) => {
-        const url = this.musicUrls.get('crabBoss');
-        if (url) URL.revokeObjectURL(url);
-        this.musicUrls.delete('crabBoss');
-        throw error;
-      })
-      .finally(() => { this.bossMusicPreparation = null; });
-    return this.bossMusicPreparation;
   }
 
   private waitForMediaReady(audio: HTMLAudioElement): Promise<void> {

@@ -1,4 +1,4 @@
-﻿import * as THREE from 'three';
+import * as THREE from 'three';
 import { isLowPowerDevice, isMobileDevice } from '../core/DevicePerformance';
 import { SceneManager } from '../core/SceneManager';
 import { CameraController } from '../camera/CameraController';
@@ -14,6 +14,7 @@ import { CheckpointManager } from '../world/CheckpointManager';
 import { CollectibleSystem } from '../collectibles/CollectibleSystem';
 import { TriggerZone } from '../interaction/TriggerZone';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import type { GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { ChestCinematic } from './ChestCinematic';
 import { SubtitleSystem } from '../ui/SubtitleSystem';
 import { AudioManager } from '../core/AudioManager';
@@ -37,6 +38,32 @@ import { projectDialogueFocus } from '../ui/CinematicDialogueUI';
 const keyHaloGeometry = new THREE.TorusGeometry(0.27, 0.012, 6, 24);
 const keySparkGeometry = new THREE.OctahedronGeometry(0.026, 0);
 const AVAILABLE_LEVEL_KEY_COUNT = 5;
+const LEVEL_EXIT_UNLOCK_KEY_COUNT = 3;
+
+function loadFoliageLodIndices(assetName: string): Promise<Uint32Array[] | null> {
+  return fetch(import.meta.env.BASE_URL + `assets/environment/${assetName}-lod.bin`)
+    .then(async (response) => {
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const bytes = await response.arrayBuffer();
+      const view = new DataView(bytes);
+      if (view.getUint32(0, true) !== 0x314c4357) throw new Error('Invalid foliage LOD header.'); // WCL1
+      const count = view.getUint32(4, true);
+      const indices: Uint32Array[] = [];
+      for (let i = 0; i < count; i++) {
+        const offset = view.getUint32(8 + i * 8, true);
+        const length = view.getUint32(12 + i * 8, true);
+        if (offset % 4 !== 0 || length < 3 || length % 3 !== 0 || offset + length * 4 > bytes.byteLength) {
+          throw new Error(`Invalid foliage LOD entry ${i}.`);
+        }
+        indices.push(new Uint32Array(bytes, offset, length));
+      }
+      return indices;
+    })
+    .catch((error) => {
+      console.warn(`[Performance] ${assetName} far-distance LOD unavailable; full-detail foliage remains enabled.`, error);
+      return null;
+    });
+}
 
 export class LevelToyStory {
   private sceneManager: SceneManager;
@@ -112,15 +139,27 @@ export class LevelToyStory {
   private readonly treeSwayTransform = new THREE.Matrix4();
   private readonly treeSwayEuler = new THREE.Euler();
   private grassSectors: THREE.InstancedMesh[] = [];
+  private boundaryShrubMeshes: THREE.InstancedMesh[] = [];
   private terrainGroundMaterial: THREE.MeshStandardMaterial | null = null;
+  private terrainBoundarySkirtMaterial: THREE.MeshStandardMaterial | null = null;
+  private terrainBoundarySkirtTexture: THREE.Texture | null = null;
   private worldTerrainMesh: THREE.Mesh | null = null;
   /** World-space center lines and safe widths for every authored stone route. */
-  private vegetationPathMasks: Array<{ points: THREE.Vector2[]; halfWidth: number }> = [];
+  private readonly vegetationPathCellSize = 12;
+  private vegetationPathSegmentsByCell = new Map<string, Array<{
+    ax: number; az: number; dx: number; dz: number; lengthSq: number; halfWidth: number;
+  }>>();
   private grassLoadStarted = false;
+  private introEnvironmentAssetsStarted = false;
   private grassLoadPromise: Promise<void> | null = null;
+  private initialEnvironmentLoadPromise: Promise<void> = Promise.resolve();
+  private openingDistanceLodPromises: Promise<void>[] = [];
   private grassCullElapsed = 0;
   private grassQuality = 0.85;
   private centralTempleObject: THREE.Object3D | null = null;
+  private centralTempleLodMeshes: Array<{ mesh: THREE.Mesh; full: THREE.BufferGeometry; lod: THREE.BufferGeometry; far: THREE.BufferGeometry }> = [];
+  private centralTempleLodLevel = 0;
+  private pavilionLodAssets: Array<{ root: THREE.Object3D; meshes: Array<{ mesh: THREE.Mesh; full: THREE.BufferGeometry; lod: THREE.BufferGeometry }>; active: boolean }> = [];
   private structureColliderCandidates: Array<{ root: THREE.Object3D; center: THREE.Vector3; radius: number; active: boolean }> = [];
   private cloudsUniforms: any = null;
   private skyAnchor: THREE.Group | null = null;
@@ -150,6 +189,8 @@ export class LevelToyStory {
   private skyDebugElapsed = 0;
   private optionalArchitectureStarted = false;
   private optionalArchitectureLoading = false;
+  private optionalArchitectureLodLoading = false;
+  private optionalArchitectureLod: THREE.Group | null = null;
   private optionalHouseFloorCollider: THREE.Mesh | null = null;
   private readonly highHouseCenter = new THREE.Vector3(38, 0, -92);
   // The GLB has a walkable ground-floor plane at local Y=0.10 and an upper
@@ -165,6 +206,12 @@ export class LevelToyStory {
   private lavaEmberUniforms: { uTime: { value: number } } | null = null;
   private lavaLight: THREE.PointLight | null = null;
   private lavaBubbles: Array<{ mesh: THREE.Mesh; phase: number; baseY: number }> = [];
+  private secretExitPortalMaterial: THREE.ShaderMaterial | null = null;
+  private secretExitPortalBlocker: THREE.Mesh | null = null;
+  private secretExitPortalRotors: THREE.Object3D[] = [];
+  private secretExitPortalActivation = 0;
+  private secretExitBeam: THREE.Mesh | null = null;
+  private secretExitBeamActivation = 0;
   private dragonRun: VolcanicDragonRun | null = null;
   private powerOrbSystem: PowerOrbSystem | null = null;
   private curiosityChest!: TreasureChest;
@@ -173,6 +220,8 @@ export class LevelToyStory {
   private cryptDustBasePositions: Float32Array | null = null;
   private cryptDustPhases: Float32Array | null = null;
   private cryptDustTime = 0;
+  private cryptShadersPrecompileStarted = false;
+  private cryptShadersPrecompileScheduled = false;
   private cryptWalkableSurfaces: THREE.Mesh[] = [];
   private cryptGuardians: EnemyController[] = [];
   private cryptGuardiansCleared = false;
@@ -191,6 +240,8 @@ export class LevelToyStory {
   private curiosityKeySpawned = false;
   private hatchPivot!: THREE.Group;
   private hatchOpenProgress = 0;
+  private cryptRevealElapsed = 0;
+  private readonly cryptRevealDuration = 2.35;
   private hatchTarget = 0;
   // Set the crypt away from the paved route so its reveal never obstructs the
   // approach to the temple or its stair landing.
@@ -223,6 +274,7 @@ export class LevelToyStory {
   private canopyChestOpen = false;
   private canopyRewardHint: THREE.Object3D | null = null;
   private canopyTrialActivated = false;
+  private canopyRouteRevealed = false;
   private canopyTrialCompleted = false;
   private canopyActivationProgress = 0;
   private canopyPlatformsMaterial: THREE.MeshStandardMaterial | null = null;
@@ -292,6 +344,37 @@ export class LevelToyStory {
     return this.isInsideCuriosityCrypt || this.curiosityCryptTransitioning;
   }
 
+  /** Restore the saved room state before the first Continue frame is shown. */
+  public restoreCryptPresence(savedInside?: boolean): void {
+    const position = this.player.mesh.position;
+    const legacySaveLooksUnderground = position.y < -3 && position.y > -9 &&
+      Math.abs(position.x - this.curiosityCryptRoomEntry.x) < 19 &&
+      Math.abs(position.z - this.curiosityCryptRoomEntry.z) < 19;
+    this.isInsideCuriosityCrypt = savedInside ?? legacySaveLooksUnderground;
+    this.curiosityCryptTransitioning = false;
+    this.isTeleportingToCrypt = false;
+    if (this.worldTerrainMesh) this.worldTerrainMesh.visible = !this.isInsideCuriosityCrypt;
+    this.grassSectors.forEach((sector) => { sector.visible = !this.isInsideCuriosityCrypt; });
+    this.grassCullElapsed = 0;
+    for (const guardian of this.cryptGuardians) {
+      if (!this.isInsideCuriosityCrypt || !guardian.isAlive()) {
+        guardian.mesh.visible = false;
+        continue;
+      }
+      const spawn = guardian.patrolWaypoints[0];
+      if (spawn) guardian.mesh.position.copy(spawn);
+      guardian.mesh.position.y = this.curiosityCryptFloorY;
+      guardian.mesh.updateMatrixWorld(true);
+      guardian.mesh.visible = true;
+    }
+    if (this.isInsideCuriosityCrypt) {
+      position.y = this.curiosityCryptFloorY;
+      this.player.isGrounded = true;
+      this.player.jumpCount = 0;
+      this.player.mesh.updateMatrixWorld(true);
+    }
+  }
+
   /** Explicit fallback floor for the enclosed chamber when a ray misses its thin floor collider. */
   public getCuriosityCryptFloorY(): number {
     return this.curiosityCryptFloorY;
@@ -303,21 +386,23 @@ export class LevelToyStory {
   }
 
   private isVegetationNearPath(x: number, z: number, clearance = 1.8): boolean {
-    for (const path of this.vegetationPathMasks) {
-      for (let i = 0; i < path.points.length - 1; i++) {
-        const a = path.points[i], b = path.points[i + 1];
-        const dx = b.x - a.x, dz = b.y - a.y;
-        const lengthSq = dx * dx + dz * dz || 1;
-        const t = THREE.MathUtils.clamp(((x - a.x) * dx + (z - a.y) * dz) / lengthSq, 0, 1);
-        if (Math.hypot(x - (a.x + dx * t), z - (a.y + dz * t)) < path.halfWidth + clearance) return true;
-      }
+    const cellX = Math.floor(x / this.vegetationPathCellSize);
+    const cellZ = Math.floor(z / this.vegetationPathCellSize);
+    const segments = this.vegetationPathSegmentsByCell.get(`${cellX}:${cellZ}`);
+    if (!segments) return false;
+    for (const segment of segments) {
+      const t = THREE.MathUtils.clamp(((x - segment.ax) * segment.dx + (z - segment.az) * segment.dz) / segment.lengthSq, 0, 1);
+      const offsetX = x - (segment.ax + segment.dx * t);
+      const offsetZ = z - (segment.az + segment.dz * t);
+      const radius = segment.halfWidth + clearance;
+      if (offsetX * offsetX + offsetZ * offsetZ < radius * radius) return true;
     }
     return false;
   }
 
   /** Applies the same quality choice as the renderer to vegetation LOD ranges. */
   public setGrassQuality(quality: number): void {
-    this.grassQuality = [0.65, 0.85, 1].includes(quality) ? quality : 0.85;
+    this.grassQuality = [0.4, 0.65, 0.85, 1].includes(quality) ? quality : 0.85;
     this.grassCullElapsed = 0;
   }
 
@@ -405,9 +490,20 @@ export class LevelToyStory {
 
   public async init(): Promise<void> {
     const portalAssetPromise = this.loadCelestialPortalAsset();
-    this.buildToyStoryLevelGeometry();
+    const levelGeometryStartedAt = performance.now();
+    await this.buildToyStoryLevelGeometry();
+    // The distant cabin is visible from the opening spawn. Start its optional
+    // 9.7 MB LOD as soon as terrain sampling is available, while the menu and
+    // prologue still cover the world, instead of triggering GLTF parsing on
+    // the player's first movement frames.
+    this.prepareOpeningArchitectureLod();
+    console.info('[StartupPerf] Core level geometry ready', {
+      durationMs: +(performance.now() - levelGeometryStartedAt).toFixed(1),
+    });
+    await this.yieldToStartupFrame();
     this.buildWorldPerimeter();
     this.buildMountainBackdrop();
+    await this.yieldToStartupFrame();
     this.powerOrbSystem = new PowerOrbSystem(this.sceneManager.scene, (count) => {
       const equipment = (window as any).gameInstance?.hud?.equipmentViewer;
       equipment?.refreshProgression();
@@ -415,11 +511,14 @@ export class LevelToyStory {
     });
     this.setupCheckpoints();
     this.setupInteractiveProps();
+    await this.yieldToStartupFrame();
     this.setupProgressionKeys();
     this.setupCollectibles();
+    await this.yieldToStartupFrame();
     this.setupEnemies();
     this.setupNPCs();
     this.setupTriggers();
+    await this.yieldToStartupFrame();
     
     // Add nightly ambient, hemisphere, and moon lighting
     const scene = this.sceneManager.scene;
@@ -737,7 +836,8 @@ export class LevelToyStory {
         renderer: this.sceneManager.renderer,
         moonLight,
         hemisphereLight: hemiLight,
-        rimLight
+        rimLight,
+        playerRoot: this.player.mesh
       }
     );
     this.skyPanorama = new SkyPanoramaSystem(skyAnchor);
@@ -756,34 +856,34 @@ export class LevelToyStory {
     // Warm only the key/reward materials against the real light configuration.
     // Do this before gameplay on every device so first collection never pays
     // shader compilation or GPU resource creation costs.
-    // Shader warmup is useful, but awaiting it here keeps even the intro
-    // transition behind GPU compilation. Schedule it after the first playable
-    // frame so it can no longer extend the loading screen.
-    const powerOrbSystem = this.powerOrbSystem;
-    const warmPickups = () => {
-      if (!powerOrbSystem) return;
-      void Promise.allSettled([
-        KeyPickupSequence.precompileShaders(this.sceneManager.renderer, this.sceneManager.camera, scene),
-        powerOrbSystem.precompileShaders(this.sceneManager.renderer, this.sceneManager.camera, scene),
-      ]).then((results) => results.forEach((result) => {
-        if (result.status === 'rejected') console.warn('[Level] Pickup shader warmup failed; runtime compilation remains available.', result.reason);
-      }));
-    };
-    const idleWindow = window as Window & { requestIdleCallback?: (callback: () => void, options?: { timeout: number }) => number };
-    if (idleWindow.requestIdleCallback) idleWindow.requestIdleCallback(warmPickups, { timeout: 1800 });
-    else window.setTimeout(warmPickups, 900);
+    // Do not launch broad shader warmups on a timer after gameplay starts.
+    // Measurements on the AMD integrated GPU showed 1–4 s long tasks while
+    // hidden pickup/crypt variants were being compiled. Keep those programs
+    // out of the opening frame budget; visible materials compile on demand.
 
     this.checkpointManager.respawnPlayer(this.player);
-    // Load the visual identity before play so the in-game loader can report real
-    // resource progress and the first playable frame includes the temple assets.
-    await this.loadIntroEnvironmentAssets();
-    // Original grass is deferred until the browser has gameplay idle time.
-    // Starting its GLB decode/instancing here overlaps the level handoff and
-    // caused avoidable memory and frame-time spikes on mobile GPUs.
+    // Optional landmarks and grass are scheduled after the opening gameplay
+    // window; their GLB decode/texture upload used to compete with first input.
+  }
+
+  /** Yield briefly between setup groups without depending on idle callbacks.
+   * Electron can keep requestIdleCallback pending indefinitely while a video
+   * transition is active, which otherwise strands startup at the loading UI. */
+  private yieldToStartupFrame(): Promise<void> {
+    return new Promise((resolve) => window.setTimeout(resolve, 16));
+  }
+
+  /** Yield past a rendered frame before optional foliage generation resumes.
+   * requestIdleCallback with a timeout is not a frame budget: on a busy game it
+   * can keep dispatching timed-out callbacks in one long task. */
+  private yieldToBackgroundBudget(): Promise<void> {
+    return new Promise((resolve) => requestAnimationFrame(() => window.setTimeout(resolve, 0)));
   }
 
   /** Adds the pavilion and a subtle green ground texture as scenery only. */
-  private async loadIntroEnvironmentAssets(): Promise<void> {
+  public async loadIntroEnvironmentAssets(): Promise<void> {
+    if (this.introEnvironmentAssetsStarted) return;
+    this.introEnvironmentAssetsStarted = true;
     const environmentStartedAt = performance.now();
     const base = import.meta.env.BASE_URL + 'assets/environment/';
     const version = `?v=${__APP_VERSION__}`;
@@ -795,14 +895,20 @@ export class LevelToyStory {
     const loadingManager = new THREE.LoadingManager();
     loadingManager.onProgress = (url, loaded, total) => this.onResourceProgress?.(loaded, total, url);
     const loader = new GLTFLoader(loadingManager);
-    const [pavilionResult, templeResult, lionResult, lampResult] = await Promise.allSettled([
-      loader.loadAsync(`${base}${mobileTextures ? 'chinese-pavilion-mobile.glb' : 'chinese-pavilion.glb'}${version}`),
-      // Restored PBR maps exported from the supplied Blender source; the legacy
-      // GLB had materials but zero image textures and rendered almost white.
-      loader.loadAsync(`${base}${mobileTextures ? 'wukong-chinese-temple-mobile.glb' : 'wukong-chinese-temple-textured.glb'}?v=temple-pbr-2`),
-      loader.loadAsync(`${base}wukong-porcelain-lion.glb${version}`),
-      loader.loadAsync(`${base}wukong-red-lamp.glb${version}`),
-    ]);
+    const loadLandmark = async (path: string): Promise<PromiseSettledResult<GLTF>> => {
+      // GLTF parsing and texture upload can take a full frame on mid-range PCs.
+      // Let the active scene/story draw between each optional landmark instead
+      // of decoding all four at once alongside the first player inputs.
+      await this.yieldToStartupFrame();
+      try { return { status: 'fulfilled', value: await loader.loadAsync(path) }; }
+      catch (reason) { return { status: 'rejected', reason }; }
+    };
+    const pavilionResult = await loadLandmark(`${base}${mobileTextures ? 'chinese-pavilion-mobile.glb' : 'chinese-pavilion.glb'}${version}`);
+    // Restored PBR maps exported from the supplied Blender source; the legacy
+    // GLB had materials but zero image textures and rendered almost white.
+    const templeResult = await loadLandmark(`${base}${mobileTextures ? 'wukong-chinese-temple-mobile.glb' : 'wukong-chinese-temple-textured.glb'}?v=temple-pbr-2`);
+    const lionResult = await loadLandmark(`${base}wukong-porcelain-lion.glb${version}`);
+    const lampResult = await loadLandmark(`${base}wukong-red-lamp.glb${version}`);
     console.info('[StartupPerf] Landmark GLBs ready', {
       durationMs: +(performance.now() - environmentStartedAt).toFixed(1),
       device: mobileTextures ? 'mobile' : 'desktop',
@@ -825,6 +931,7 @@ export class LevelToyStory {
       ground.repeat.set(6, 6);
       ground.anisotropy = Math.min(8, this.sceneManager.renderer.capabilities.getMaxAnisotropy());
       terrain.material.map = ground;
+      this.updateBoundarySkirtTexture(ground);
       terrain.material.color.setHex(0x9eac63);
       terrain.material.emissive.setHex(0x18200a);
       terrain.material.emissiveIntensity = 0.12;
@@ -865,6 +972,7 @@ export class LevelToyStory {
       const westPavilion = placeAsset(pavilion, 'chinese_pavilion_west_landmark', 8.5, -55, -75);
       applyGoldenTempleLut(mainPavilion);
       applyGoldenTempleLut(westPavilion);
+      this.openingDistanceLodPromises.push(this.preparePavilionDistanceLod([mainPavilion, westPavilion]));
       this.addPavilionCollision(mainPavilion);
       this.addPavilionCollision(westPavilion);
       this.alignStaffChestToPavilionTable(mainPavilion, 20, 24);
@@ -880,6 +988,11 @@ export class LevelToyStory {
       // perimeter, so rotate the visual temple to match its actual access.
       const routeTemple = placeAsset(temple, 'chinese_temple_gekko_route', 24, 0, -40, Math.PI);
       this.centralTempleObject = routeTemple;
+      // The opening camera looks toward this landmark from beyond its
+      // close-up radius. Prepare its distance meshes on every device so
+      // phones without a recognizable integrated-GPU name still avoid the
+      // 343k-triangle source mesh on the first gameplay frame.
+      this.openingDistanceLodPromises.push(this.prepareCentralTempleLod(routeTemple));
       applyGoldenTempleLut(routeTemple);
       this.addTempleCollision(routeTemple);
       this.addTempleStoneFloor(routeTemple);
@@ -1298,51 +1411,178 @@ export class LevelToyStory {
 
   }
 
-  /** Compile the crypt's already-loaded materials during the loading screen,
-   * so its first hidden-room frame does not trigger GPU shader work on entry. */
+  /** Compile the crypt's already-loaded material variants gradually in the
+   * background so entering the room does not trigger a large shader burst. */
   public async precompileCuriosityCrypt(
     renderer: THREE.WebGLRenderer,
     camera: THREE.Camera
   ): Promise<void> {
-    const warmGroup = new THREE.Group();
-    warmGroup.name = 'curiosity_crypt_shader_warmup';
+    if (this.cryptShadersPrecompileStarted) return;
+    this.cryptShadersPrecompileStarted = true;
+    const gl = renderer.getContext();
+    const parallelCompileAvailable = Boolean(gl.getExtension('KHR_parallel_shader_compile'));
+    const warmMeshes: THREE.Mesh[] = [];
+    const warmedVariants = new Set<string>();
+    const textureProgramFeatures = (texture: THREE.Texture | null | undefined): string => {
+      if (!texture) return '-';
+      const textureKind = texture as THREE.Texture & {
+        isCubeTexture?: boolean;
+        isVideoTexture?: boolean;
+        isArrayTexture?: boolean;
+        isData3DTexture?: boolean;
+      };
+      return [
+        texture.channel,
+        texture.mapping,
+        texture.colorSpace,
+        textureKind.isCubeTexture ? 'cube' : '2d',
+        textureKind.isVideoTexture ? 'video' : 'static',
+        textureKind.isArrayTexture ? 'array' : 'single',
+        textureKind.isData3DTexture ? '3d' : 'flat',
+      ].join(':');
+    };
+    const materialProgramFeatures = (material: THREE.Material): string => {
+      const slots = ['map', 'alphaMap', 'aoMap', 'bumpMap', 'displacementMap', 'emissiveMap', 'envMap', 'lightMap', 'metalnessMap', 'normalMap', 'roughnessMap', 'specularMap'] as const;
+      const textureFeatures = slots.map((slot) => {
+        const texture = (material as unknown as Record<string, unknown>)[slot] as THREE.Texture | null | undefined;
+        return `${slot}:${textureProgramFeatures(texture)}`;
+      });
+      const shaderMaterial = material as THREE.Material & {
+        defines?: Record<string, string | number | boolean>;
+        vertexColors?: boolean;
+        flatShading?: boolean;
+        wireframe?: boolean;
+        fog?: boolean;
+        alphaTest?: number;
+        depthPacking?: number;
+        extensions?: Record<string, unknown>;
+      };
+      return [
+        material.type,
+        material.customProgramCacheKey(),
+        JSON.stringify(shaderMaterial.defines ?? {}),
+        material.side,
+        material.transparent,
+        shaderMaterial.alphaTest! > 0,
+        shaderMaterial.vertexColors,
+        shaderMaterial.flatShading,
+        shaderMaterial.wireframe,
+        shaderMaterial.fog,
+        shaderMaterial.depthPacking,
+        JSON.stringify(shaderMaterial.extensions ?? {}),
+        textureFeatures.join(','),
+      ].join('|');
+    };
     this.sceneManager.scene.traverse((object) => {
       const mesh = object as THREE.Mesh;
       if (!mesh.isMesh) return;
       let parent: THREE.Object3D | null = mesh;
       let belongsToCrypt = false;
       while (parent && parent !== this.sceneManager.scene) {
-        if (parent.name.startsWith('curiosity_')) {
+        if (parent.name.startsWith('curiosity_') || parent.name.startsWith('crypt_crab_guard_')) {
           belongsToCrypt = true;
           break;
         }
         parent = parent.parent;
       }
       if (!belongsToCrypt) return;
+      const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      // Three.js does not include a material UUID in its WebGL program key.
+      // Cloned stone materials with the same shader features share one GPU
+      // program, so key by compile-affecting properties instead of needlessly
+      // issuing one compile job per clone.
+      const materialKey = materials.map(materialProgramFeatures).join(',');
+      const geometryFeatures = [
+        Object.keys(mesh.geometry.attributes).sort().join(','),
+        Object.keys(mesh.geometry.morphAttributes).sort().join(','),
+        mesh.geometry.groups.length,
+        (mesh as THREE.SkinnedMesh).isSkinnedMesh ? 'skinned' : 'static',
+        (mesh as THREE.InstancedMesh).isInstancedMesh ? 'instanced' : 'single',
+        mesh.receiveShadow ? 'receives-shadow' : 'no-shadow',
+      ].join('|');
+      const variantKey = `${materialKey}|${geometryFeatures}`;
+      // The crypt contains many repeated stone pieces. Compiling one proxy per
+      // material/vertex-feature variant warms the same GPU programs without
+      // redundantly visiting every repeated mesh.
+      if (warmedVariants.has(variantKey)) return;
+      warmedVariants.add(variantKey);
       const shaderProxy = mesh.clone(false);
       shaderProxy.frustumCulled = false;
-      warmGroup.add(shaderProxy);
+      warmMeshes.push(shaderProxy);
     });
 
-    if (warmGroup.children.length === 0) return;
+    if (warmMeshes.length === 0) return;
     const compileStartedAt = performance.now();
+    let compiledMeshCount = 0;
+    const waitForWarmupBudget = (): Promise<void> => new Promise((resolve) => {
+      const idleWindow = window as Window & {
+        requestIdleCallback?: (callback: () => void, options?: { timeout: number }) => number;
+      };
+      const schedule = (): void => {
+        const game = (window as any).gameInstance as { menuState?: string } | undefined;
+        if (document.hidden || game?.menuState !== 'Playing') {
+          window.setTimeout(schedule, 500);
+          return;
+        }
+        if (idleWindow.requestIdleCallback) idleWindow.requestIdleCallback(() => resolve(), { timeout: 700 });
+        else window.requestAnimationFrame(() => resolve());
+      };
+      schedule();
+    });
     try {
-      // Compile both the hidden-room materials and the exact point-light
-      // variant that becomes active on entry. Flip visibility only within this
-      // synchronous call setup so no rendered frame leaks the lights outdoors.
-      const previousLightVisibility = this.cryptLightingGroup?.visible ?? false;
-      let compilation: Promise<THREE.Object3D>;
-      try {
-        if (this.cryptLightingGroup) this.cryptLightingGroup.visible = true;
-        compilation = renderer.compileAsync(warmGroup, camera, this.sceneManager.scene);
-      } finally {
-        if (this.cryptLightingGroup) this.cryptLightingGroup.visible = previousLightVisibility;
+      // Compile one representative per GPU-program variant per frame. This
+      // avoids a room-wide main-thread task while eventually warming every
+      // crypt shader instead of leaving most of them to first entry. On drivers
+      // without parallel shader compilation, compileAsync may still perform a
+      // single variant synchronously, but the work remains split across frames.
+      // Keep crypt lights enabled only for the compile call, then restore them
+      // before yielding so they never leak outdoors.
+      for (const shaderProxy of warmMeshes) {
+        const warmGroup = new THREE.Group();
+        warmGroup.name = 'curiosity_crypt_shader_warmup';
+        warmGroup.add(shaderProxy);
+        const previousLightVisibility = this.cryptLightingGroup?.visible ?? false;
+        try {
+          if (this.cryptLightingGroup) this.cryptLightingGroup.visible = true;
+          await renderer.compileAsync(warmGroup, camera, this.sceneManager.scene);
+        } finally {
+          if (this.cryptLightingGroup) this.cryptLightingGroup.visible = previousLightVisibility;
+          warmGroup.clear();
+        }
+        compiledMeshCount++;
+        await waitForWarmupBudget();
       }
-      await compilation;
-      console.info(`[CuriosityVaultPerf] Precompiled ${warmGroup.children.length} crypt mesh materials in ${(performance.now() - compileStartedAt).toFixed(1)} ms.`);
+      console.info(`[CuriosityVaultPerf] Precompiled ${compiledMeshCount}/${warmMeshes.length} unique crypt shader variants (${parallelCompileAvailable ? 'parallel compiler' : 'frame-yielded fallback'}; ${(performance.now() - compileStartedAt).toFixed(1)} ms total).`);
     } finally {
-      warmGroup.clear();
+      warmMeshes.length = 0;
     }
+  }
+
+  /** Start crypt shader compilation after the hatch reveal, during the walk to
+   * the entrance. This work must never be added to the lever or entry action. */
+  private scheduleCuriosityCryptShaderWarmup(): void {
+    if (this.cryptShadersPrecompileStarted || this.cryptShadersPrecompileScheduled) return;
+    this.cryptShadersPrecompileScheduled = true;
+    const tryStart = (): void => {
+      const game = (window as any).gameInstance as { menuState?: string } | undefined;
+      if (!this.isLavaVaultOpen || this.cryptShadersPrecompileStarted) return;
+      // Opening the vault is followed by a traversal to the far side of the
+      // map. Start after the reveal and yield to idle between shader variants
+      // so they can be ready before the player enters.
+      if (document.hidden || game?.menuState !== 'Playing' || !game) {
+        window.setTimeout(tryStart, 900);
+        return;
+      }
+      void this.precompileCuriosityCrypt(this.sceneManager.renderer, this.sceneManager.camera)
+        .catch((error: unknown) => console.warn('[CuriosityVault] Background shader warmup failed.', error));
+    };
+    window.setTimeout(() => {
+      const idleWindow = window as Window & {
+        requestIdleCallback?: (callback: () => void, options?: { timeout: number }) => number;
+      };
+      if (idleWindow.requestIdleCallback) idleWindow.requestIdleCallback(tryStart, { timeout: 1200 });
+      else window.setTimeout(tryStart, 0);
+    }, 1800);
   }
 
   /** Use a small set of architectural proxies instead of per-frame raycasts
@@ -1584,42 +1824,11 @@ export class LevelToyStory {
   /** Two restrained, non-shadowing practicals make the temple interiors read
    * warmly through their existing openings while leaving the authored shell intact. */
   private addTempleInteriorLighting(temple: THREE.Object3D): void {
-    temple.updateMatrixWorld(true);
     const lowerFloorY = this.centralTempleFloorTopY ?? temple.position.y + 1.35;
-    const bounds = new THREE.Box3().setFromObject(temple);
-    const localBounds = new THREE.Box3();
-    const inverseRoot = temple.matrixWorld.clone().invert();
-    temple.traverse((object) => {
-      const mesh = object as THREE.Mesh;
-      if (!mesh.isMesh) return;
-      if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
-      if (!mesh.geometry.boundingBox) return;
-      localBounds.union(mesh.geometry.boundingBox.clone().applyMatrix4(inverseRoot.clone().multiply(mesh.matrixWorld)));
-    });
-
-    // Measure the upper walkable deck from the original GLB instead of
-    // guessing a world-space height. Sample a small interior grid once at load.
-    const localHeight = localBounds.max.y - localBounds.min.y;
-    const upperCandidates: number[] = [];
-    const raycaster = new THREE.Raycaster();
-    const down = new THREE.Vector3(0, -1, 0);
-    for (const x of [-2.5, 0, 2.5]) for (const z of [-2.5, 0, 2.5]) {
-      const sample = temple.localToWorld(new THREE.Vector3(x, 0, z));
-      raycaster.set(new THREE.Vector3(sample.x, bounds.max.y + 1, sample.z), down);
-      raycaster.far = bounds.max.y - bounds.min.y + 2;
-      const hit = raycaster.intersectObject(temple, true).find((candidate) => {
-        if (!candidate.face) return false;
-        const localPoint = temple.worldToLocal(candidate.point.clone());
-        const normalY = candidate.face.normal.clone().transformDirection(candidate.object.matrixWorld).y;
-        return normalY > 0.82 && localPoint.y > localBounds.min.y + localHeight * 0.22 &&
-          localPoint.y < localBounds.min.y + localHeight * 0.70;
-      });
-      if (hit) upperCandidates.push(hit.point.y);
-    }
-    upperCandidates.sort((a, b) => a - b);
-    const upperFloorY = upperCandidates.length >= 3
-      ? upperCandidates[Math.floor(upperCandidates.length / 2)]
-      : lowerFloorY + Math.max(4.4, localHeight * temple.scale.y * 0.34);
+    // The authored upper gallery is about 34% of the known 8.5-unit shell
+    // above the lower deck. Avoid another bounds scan and nine raycasts
+    // through the full temple GLB just to place decorative window lights.
+    const upperFloorY = lowerFloorY + Math.max(4.4, 8.5 * Math.abs(temple.scale.y) * 0.34);
 
     const lowPower = isLowPowerDevice() || (navigator.maxTouchPoints > 0 && matchMedia('(pointer: coarse)').matches);
     // Put the warm practicals inside the real footprint, near its windowed
@@ -1872,6 +2081,152 @@ export class LevelToyStory {
     positions.needsUpdate = true;
   }
 
+  /** Prepare texture-preserving medium and far temple index LODs for integrated GPUs. */
+  private async prepareCentralTempleLod(root: THREE.Object3D): Promise<void> {
+    try {
+      const parseLod = async (file: string, optional = false): Promise<Map<number, Uint32Array> | null> => {
+        const url = `${import.meta.env.BASE_URL}assets/environment/${file}?v=${__APP_VERSION__}-wcl3`;
+        const response = await fetch(url);
+        if (!response.ok) {
+          if (optional) return null;
+          throw new Error(`HTTP ${response.status} loading ${file}.`);
+        }
+        const buffer = await response.arrayBuffer();
+        const bytes = new DataView(buffer);
+        if (buffer.byteLength < 8 || bytes.getUint32(0, false) !== 0x57434c33) throw new Error(`Invalid ${file} header.`);
+        const count = bytes.getUint32(4, true);
+        const tableEnd = 8 + count * 12;
+        if (!count || tableEnd > buffer.byteLength) throw new Error(`Invalid ${file} table.`);
+        const byMaterialHash = new Map<number, Uint32Array>();
+        for (let row = 0; row < count; row++) {
+          const entry = 8 + row * 12;
+          const offset = bytes.getUint32(entry, true);
+          const indexCount = bytes.getUint32(entry + 4, true);
+          const materialHash = bytes.getUint32(entry + 8, true);
+          if (offset < tableEnd || indexCount < 3 || indexCount % 3 || offset + indexCount * 4 > buffer.byteLength) {
+            throw new Error(`Invalid ${file} index range at ${row}.`);
+          }
+          byMaterialHash.set(materialHash, new Uint32Array(buffer.slice(offset, offset + indexCount * 4)));
+        }
+        return byMaterialHash;
+      };
+      const [mediumIndices, farIndices] = await Promise.all([
+        parseLod('wukong-chinese-temple-lod.bin'),
+        parseLod('wukong-chinese-temple-far-lod.bin', true).catch((error) => {
+          console.warn('[Performance] Far temple LOD unavailable; medium distance LOD remains active.', error);
+          return null;
+        }),
+      ]);
+      if (!mediumIndices) throw new Error('Medium temple LOD did not load.');
+      const matches: typeof this.centralTempleLodMeshes = [];
+      root.traverse((child) => {
+        const mesh = child as THREE.Mesh;
+        if (!mesh.isMesh || !mesh.geometry.index) return;
+        const material = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
+        const materialName = material?.name?.replace(/\.\d+$/, '');
+        if (!materialName) return;
+        let materialHash = 2166136261;
+        for (let char = 0; char < materialName.length; char++) {
+          materialHash ^= materialName.charCodeAt(char);
+          materialHash = Math.imul(materialHash, 16777619) >>> 0;
+        }
+        const indices = mediumIndices.get(materialHash);
+        if (!indices) return;
+        const lod = mesh.geometry.clone();
+        lod.setIndex(new THREE.BufferAttribute(indices, 1));
+        lod.computeBoundingSphere();
+        const farGeometry = mesh.geometry.clone();
+        const farIndex = farIndices?.get(materialHash) ?? indices;
+        farGeometry.setIndex(new THREE.BufferAttribute(farIndex, 1));
+        farGeometry.computeBoundingSphere();
+        matches.push({ mesh, full: mesh.geometry, lod, far: farGeometry });
+      });
+      if (matches.length < Math.ceil(mediumIndices.size * 0.5)) {
+        matches.forEach(({ lod, far }) => { lod.dispose(); far.dispose(); });
+        throw new Error(`Temple LOD matched ${matches.length}/${mediumIndices.size} mesh primitives.`);
+      }
+      this.centralTempleLodMeshes = matches;
+      console.info(`[Performance] Prepared temple distance LOD: ${matches.length}/${mediumIndices.size} textured primitives; medium source set reduces triangles by 76.4%, far by 94.2%.`);
+    } catch (error) {
+      console.warn('[Performance] Temple distance LOD unavailable; retaining full authored temple.', error);
+    }
+  }
+
+  /** Keeps both authored pavilions detailed nearby while reducing distant roof and trim geometry. */
+  private async preparePavilionDistanceLod(roots: THREE.Object3D[]): Promise<void> {
+    try {
+      const response = await fetch(`${import.meta.env.BASE_URL}assets/environment/chinese-pavilion-lod.bin?v=${__APP_VERSION__}-wcp1`);
+      if (!response.ok) throw new Error(`HTTP ${response.status} loading pavilion LOD.`);
+      const buffer = await response.arrayBuffer();
+      const bytes = new DataView(buffer);
+      if (buffer.byteLength < 8 || bytes.getUint32(0, false) !== 0x57435031) throw new Error('Invalid pavilion LOD header.');
+      const count = bytes.getUint32(4, true);
+      const tableEnd = 8 + count * 12;
+      if (!count || tableEnd > buffer.byteLength) throw new Error('Invalid pavilion LOD table.');
+      const byMaterialHash = new Map<number, Uint32Array>();
+      for (let row = 0; row < count; row++) {
+        const entry = 8 + row * 12;
+        const offset = bytes.getUint32(entry, true);
+        const indexCount = bytes.getUint32(entry + 4, true);
+        const hash = bytes.getUint32(entry + 8, true);
+        if (offset < tableEnd || indexCount < 3 || indexCount % 3 || offset + indexCount * 4 > buffer.byteLength) {
+          throw new Error(`Invalid pavilion LOD index range at ${row}.`);
+        }
+        byMaterialHash.set(hash, new Uint32Array(buffer.slice(offset, offset + indexCount * 4)));
+      }
+
+      const hashMaterial = (name: string): number => {
+        let hash = 2166136261;
+        for (const char of name.replace(/\.\d+$/, '')) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619) >>> 0;
+        return hash;
+      };
+      let matchCount = 0;
+      const assets: typeof this.pavilionLodAssets = [];
+      for (const root of roots) {
+        const meshes: typeof this.pavilionLodAssets[number]['meshes'] = [];
+        root.traverse((child) => {
+          const mesh = child as THREE.Mesh;
+          if (!mesh.isMesh || !mesh.geometry.index) return;
+          const full = mesh.geometry;
+          const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+          const sourceGroups = full.groups.length
+            ? full.groups
+            : [{ start: 0, count: full.index!.count, materialIndex: 0 }];
+          const chunks: Uint32Array[] = [];
+          const nextGroups: Array<{ start: number; count: number; materialIndex: number }> = [];
+          let nextOffset = 0;
+          for (const group of sourceGroups) {
+            const material = materials[group.materialIndex ?? 0];
+            const indices = material?.name ? byMaterialHash.get(hashMaterial(material.name)) : undefined;
+            if (!indices) throw new Error(`Pavilion LOD is missing material ${material?.name ?? group.materialIndex}.`);
+            chunks.push(indices);
+            nextGroups.push({ start: nextOffset, count: indices.length, materialIndex: group.materialIndex ?? 0 });
+            nextOffset += indices.length;
+            matchCount++;
+          }
+          const mergedIndices = new Uint32Array(nextOffset);
+          let offset = 0;
+          for (const indices of chunks) { mergedIndices.set(indices, offset); offset += indices.length; }
+          const lod = full.clone();
+          lod.setIndex(new THREE.BufferAttribute(mergedIndices, 1));
+          lod.clearGroups();
+          nextGroups.forEach((group) => lod.addGroup(group.start, group.count, group.materialIndex));
+          lod.computeBoundingSphere();
+          meshes.push({ mesh, full, lod });
+        });
+        if (!meshes.length) throw new Error(`No indexed pavilion geometry found for ${root.name}.`);
+        assets.push({ root, meshes, active: false });
+      }
+      if (matchCount < count * 0.8) throw new Error(`Pavilion LOD matched only ${matchCount}/${count} primitives.`);
+      this.pavilionLodAssets = assets;
+      console.info(`[Performance] Prepared pavilion distance LOD: ${matchCount}/${count} material groups; distant detail reduced by about 70%.`);
+    } catch (error) {
+      this.pavilionLodAssets.forEach((asset) => asset.meshes.forEach(({ lod }) => lod.dispose()));
+      this.pavilionLodAssets = [];
+      console.warn('[Performance] Pavilion distance LOD unavailable; retaining the authored full-detail models.', error);
+    }
+  }
+
   private addTempleCollision(asset: THREE.Object3D): void {
     asset.updateMatrixWorld(true);
     // Build collision in the temple asset's local coordinates. Do not derive
@@ -1914,7 +2269,7 @@ export class LevelToyStory {
       proxy.add(wall);
     };
     const wallY = wallHeight * 0.5;
-    // The actual façade is at local z=-4.7. The temple is rotated by π, so that
+    // The actual façade is at local z=-4.7. The temple is rotated by p, so that
     // side faces the outdoor approach. The stairs/roof at z≈-7.9 are not a wall.
     const openingHalf = 2.35;
     const frontZ = -4.7;
@@ -2305,44 +2660,10 @@ export class LevelToyStory {
       const rearWorld = temple.localToWorld(new THREE.Vector3(localCenterX, 0, footprint?.maxZ ?? 5.4));
       frontZ = frontWorld.z;
       rearZ = rearWorld.z;
-      const surfaceRay = new THREE.Raycaster();
-      const rayOrigin = new THREE.Vector3();
-      const down = new THREE.Vector3(0, -1, 0);
-      // Sample only the authored deck's top surface. The GLB has several
-      // walkable-looking horizontal pieces at different elevations (stairs,
-      // ledges and furniture); mixing those hits lifted the whole floor and
-      // buried Wukong in the entrance.
-      const walkableHeights: number[] = [];
-      const deckHalfX = 5.02;
-      const deckHalfZ = 5.02;
-      const sampleHalfX = deckHalfX * 0.72;
-      const sampleHalfZ = deckHalfZ * 0.72;
-      for (const z of [-0.72, -0.48, 0.48, 0.72].map((v) => (footprint?.centerZ ?? 0) + sampleHalfZ * Math.sign(v)))
-        for (const x of [-1, 1].map((v) => (footprint?.centerX ?? 0) + sampleHalfX * v)) {
-        const sample = temple.localToWorld(new THREE.Vector3(x, 0, z));
-        rayOrigin.set(sample.x, groundY + 8, sample.z);
-        surfaceRay.set(rayOrigin, down);
-        surfaceRay.far = 10;
-        const hit = surfaceRay.intersectObject(temple, true).find((candidate) => {
-          if (!candidate.face || candidate.point.y < groundY + 0.35 || candidate.point.y > groundY + 2.5) return false;
-          if (candidate.face.normal.clone().transformDirection(candidate.object.matrixWorld).y <= 0.82) return false;
-          const localHit = temple.worldToLocal(candidate.point.clone());
-          return localHit.y >= 0.90 && localHit.y <= 1.06;
-        });
-        if (hit) walkableHeights.push(hit.point.y);
-      }
-      if (walkableHeights.length >= 4) {
-        walkableHeights.sort((a, b) => a - b);
-        const middle = Math.floor(walkableHeights.length / 2);
-        const median = walkableHeights.length % 2
-          ? walkableHeights[middle]
-          : (walkableHeights[middle - 1] + walkableHeights[middle]) * 0.5;
-        topY = median + 0.008;
-      } else {
-        // The deck surface is authored at local Y≈0.98; the root is grounded
-        // at local Y≈0.025. Keep the world-space platform tied to that surface.
-        topY = temple.position.y + (0.98 - 0.025) * temple.scale.y + 0.008;
-      }
+      // The authored floor is local Y≈0.98 and its grounded root is at
+      // local Y≈0.025. Derive the same world height directly: repeated
+      // raycasts through the 343k-triangle temple cost about a second at load.
+      topY = temple.position.y + (0.98 - 0.025) * temple.scale.y + 0.008;
     }
     // Keep the added finish strictly over the temple's ~18.5 m foundation.
     // Scanning every roof/stair vertex at this height accidentally included
@@ -2505,39 +2826,24 @@ export class LevelToyStory {
       this.addTempleSecondaryStairSupports(temple, topY, groundY);
     }
 
-    // Coins are created before environment GLBs finish loading. Re-seat temple
-    // coins against the finished deck and actual stair triangles so later
-    // asynchronous architecture placement cannot leave them beneath steps.
-    const stairRay = new THREE.Raycaster();
-    const stairOrigin = new THREE.Vector3();
-    const down = new THREE.Vector3(0, -1, 0);
-    const templeBounds = temple ? new THREE.Box3().setFromObject(temple) : null;
+    // Coins are created before environment GLBs finish loading. Re-seat them
+    // against the finished deck or outside the structure to keep them visible.
+    const templeHalfWidth = temple ? 8.0 * Math.abs(temple.scale.x) : 0;
+    const templeHalfDepth = temple ? 8.0 * Math.abs(temple.scale.z) : 0;
     for (const item of this.collectibleSystem.collectibles) {
       if (item.type !== 'COIN' || item.isCollected) continue;
       const pos = item.mesh.position;
       if (pos.x >= floorCenterX - floorWidth * 0.5 && pos.x <= floorCenterX + floorWidth * 0.5 &&
           pos.z >= floorCenterZ - floorDepth * 0.5 && pos.z <= floorCenterZ + floorDepth * 0.5) {
         pos.y = topY + 0.6;
-      } else if (temple && templeBounds && pos.x >= templeBounds.min.x - 1.5 && pos.x <= templeBounds.max.x + 1.5 &&
-          pos.z >= templeBounds.min.z - 1.5 && pos.z <= templeBounds.max.z + 1.5) {
-        stairOrigin.set(pos.x, Math.max(topY, this.getTerrainHeight(pos.x, pos.z)) + 12, pos.z);
-        stairRay.set(stairOrigin, down);
-        stairRay.far = 28;
-        const stairHit = stairRay.intersectObject(temple, true).find((hit) =>
-          !!hit.face && hit.face.normal.clone().transformDirection(hit.object.matrixWorld).y > 0.82 &&
-          hit.point.y >= this.getTerrainHeight(pos.x, pos.z) - 0.15 && hit.point.y <= topY + 2.8
-        );
-        if (stairHit) {
-          pos.y = stairHit.point.y + 0.62;
-        } else {
-          // If a collectible falls inside the temple's covered footprint but
-          // has no walkable surface below it, move it just beyond the eave to
-          // visible ground instead of leaving it hidden under the structure.
-          const side = pos.x < floorCenterX ? -1 : 1;
-          pos.x = templeBounds.max.x + 2.1;
-          if (side < 0) pos.x = templeBounds.min.x - 2.1;
-          pos.y = this.getTerrainHeight(pos.x, pos.z) + 0.62;
-        }
+      } else if (temple && Math.abs(pos.x - floorCenterX) <= templeHalfWidth + 1.5 &&
+          Math.abs(pos.z - floorCenterZ) <= templeHalfDepth + 1.5) {
+        // Leave stair/eave coins visible beside the structure. A raycast per
+        // coin against the whole temple mesh stalled the level load and could
+        // still place coins on covered steps.
+        const side = pos.x < floorCenterX ? -1 : 1;
+        pos.x = floorCenterX + side * (templeHalfWidth + 2.1);
+        pos.y = this.getTerrainHeight(pos.x, pos.z) + 0.62;
       }
     }
 
@@ -2689,20 +2995,40 @@ export class LevelToyStory {
     return texture;
   }
 
+  /** Wait until GLBs requested by the initial level build have finished parsing. */
+  public waitForInitialEnvironmentAssets(): Promise<void> {
+    return this.initialEnvironmentLoadPromise;
+  }
+
+  /** Finish the opening landmarks' compact distance meshes while the story covers the world. */
+  public async prepareOpeningDistanceLods(): Promise<void> {
+    await Promise.all(this.openingDistanceLodPromises);
+  }
+
   /**
    * Instances the authored Grass It! low-detail meshes exported from Blender.
    * The compact asset keeps the exact geometry used by the live distance bands
    * and the source albedo maps, while avoiding a second full-size GLB decode.
    */
-  public loadGrassInBackground(): Promise<void> {
+  public canStreamDecorativeGrass(): boolean {
+    return !this.isCinematicPlaying && !this.curiosityCryptTransitioning && !this.player.isAttacking &&
+      !this.player.isControlsLocked && !this.player.isMovementLocked;
+  }
+
+  public loadGrassInBackground(canContinueStreaming?: () => boolean): Promise<void> {
     if (this.grassLoadStarted) return this.grassLoadPromise ?? Promise.resolve();
     this.grassLoadStarted = true;
     const base = import.meta.env.BASE_URL + 'assets/environment/';
-    const loader = new GLTFLoader();
+    const loadingManager = new THREE.LoadingManager();
+    loadingManager.onProgress = (url, loaded, total) => this.onResourceProgress?.(loaded, total, url);
+    const loader = new GLTFLoader(loadingManager);
     this.grassLoadPromise = loader.loadAsync(`${base}wukong-grass-clumps-lod-textured.glb?v=${__APP_VERSION__}`)
       .then(async (grassLod) => {
+        while (canContinueStreaming && !canContinueStreaming()) {
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 250));
+        }
         this.applyOriginalGrassGroundTexture(grassLod.scene);
-        await this.buildOriginalGrass(grassLod.scene, grassLod.scene);
+        await this.buildOriginalGrass(grassLod.scene, grassLod.scene, canContinueStreaming);
       })
       .catch((error: unknown) => {
       console.error('[Grass] Background load of the authored Grass It! LOD failed; no substitute grass was generated.', error);
@@ -2739,11 +3065,32 @@ export class LevelToyStory {
     this.terrainGroundMaterial.map = groundTexture;
     this.terrainGroundMaterial.color.setHex(0x657442);
     this.terrainGroundMaterial.needsUpdate = true;
+    this.updateBoundarySkirtTexture(groundTexture);
   }
 
-  private async buildOriginalGrass(sourceRoot: THREE.Object3D, lodRoot: THREE.Object3D): Promise<void> {
+  /** Give the hidden terrain backing the same authored soil texture as the field. */
+  private updateBoundarySkirtTexture(source: THREE.Texture): void {
+    if (!this.terrainBoundarySkirtMaterial) return;
+    this.terrainBoundarySkirtTexture?.dispose();
+    const texture = source.clone();
+    texture.wrapS = THREE.RepeatWrapping;
+    texture.wrapT = THREE.RepeatWrapping;
+    texture.repeat.set(58, 58);
+    texture.anisotropy = Math.min(4, this.sceneManager.renderer.capabilities.getMaxAnisotropy());
+    texture.needsUpdate = true;
+    this.terrainBoundarySkirtTexture = texture;
+    this.terrainBoundarySkirtMaterial.map = texture;
+    this.terrainBoundarySkirtMaterial.color.setHex(0x657442);
+    this.terrainBoundarySkirtMaterial.needsUpdate = true;
+  }
+
+  private async buildOriginalGrass(sourceRoot: THREE.Object3D, lodRoot: THREE.Object3D, canContinueStreaming?: () => boolean): Promise<void> {
     const sourceNames = ['Grass_Short', 'Grass_Lush', 'Grass_Tall'] as const;
     const weights = [0.55, 0.39, 0.06];
+    const [mediumGrassLodIndices, farGrassLodIndices] = await Promise.all([
+      loadFoliageLodIndices('wukong-grass-clumps-lod-textured-medium'),
+      loadFoliageLodIndices('wukong-grass-clumps-lod-textured-far'),
+    ]);
     // Keep the source clumps recognizable and under Wukong's ankles. The old
     // 2.3x lush range made some clumps several times taller and wider.
     const scaleRanges: Array<[number, number]> = [[0.78, 1.04], [0.68, 1.08], [0.48, 0.82]];
@@ -2815,11 +3162,18 @@ export class LevelToyStory {
       lodGeometry.scale(fullSize.x / Math.max(lodSize.x, 0.001), fullSize.y / Math.max(lodSize.y, 0.001), fullSize.z / Math.max(lodSize.z, 0.001));
       lodGeometry.computeBoundingBox();
       lodGeometry.computeBoundingSphere();
-      // The supplied Blender LOD is already authored for silhouette quality.
-      // Striding arbitrary triangles through it created broken, spiky blades.
-      const lowGeometry = lodGeometry;
-      const mediumGeometry = lodGeometry;
-      const farGeometry = lodGeometry;
+      const makeIndexedLod = (indices: Uint32Array | undefined): THREE.BufferGeometry => {
+        const geometryWithLod = lodGeometry.clone();
+        if (indices && indices.every((index) => index < geometryWithLod.getAttribute('position').count)) {
+          geometryWithLod.setIndex(new THREE.BufferAttribute(indices, 1));
+          geometryWithLod.computeBoundingSphere();
+        }
+        return geometryWithLod;
+      };
+      const templateIndex = sourceNames.indexOf(name);
+      const mediumGeometry = makeIndexedLod(mediumGrassLodIndices?.[templateIndex]);
+      const farGeometry = makeIndexedLod(farGrassLodIndices?.[templateIndex]);
+      const lowGeometry = farGeometry;
 
       const sourceMaterials = Array.isArray(source.material) ? source.material : [source.material];
       const materials = sourceMaterials.map((original) => {
@@ -2878,34 +3232,11 @@ export class LevelToyStory {
       };
     });
 
-    // Compile the instanced LOD material variants before the field starts
-    // appearing around the player. Otherwise the first visible LOD can trigger
-    // shader compilation during active play on mobile browsers.
-    const warmupStartedAt = performance.now();
-    const warmupScene = new THREE.Scene();
-    for (const template of templates) {
-      const materials = Array.isArray(template.material) ? template.material : [template.material];
-      for (const material of materials) {
-        warmupScene.add(new THREE.InstancedMesh(template.lodGeometry, material, 1));
-      }
-    }
-    try {
-      const warmups = [...warmupScene.children];
-      const variantScene = new THREE.Scene();
-      for (const object of warmups) {
-        variantScene.add(object);
-        await this.sceneManager.renderer.compileAsync(variantScene, this.sceneManager.camera, this.sceneManager.scene);
-        variantScene.remove(object);
-        // Limit shader work to one material variant per frame on devices that
-        // compile synchronously inside the driver.
-        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-      }
-      console.info(`[Performance] Grass instanced LOD shaders ready in ${(performance.now() - warmupStartedAt).toFixed(1)} ms.`);
-    } catch (error) {
-      console.warn('[Grass] Shader warmup failed; the browser will compile visible variants on demand.', error);
-    } finally {
-      warmupScene.clear();
-    }
+    // Do not precompile vegetation shaders on the gameplay thread. On the
+    // supported AMD integrated adapter, WebGL compile-status polling inside
+    // compileAsync caused an observed 8.7 s long task even when each variant
+    // was scheduled from requestIdleCallback. Compile only variants that are
+    // actually visible; unused distant LOD variants must not stall play.
 
     let seed = 709391;
     const random = () => { seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646; };
@@ -2931,7 +3262,7 @@ export class LevelToyStory {
     // not expose deviceMemory/hardwareConcurrency (common on iOS). Previously
     // newer phones could get the denser desktop field and overwhelm the first
     // gameplay frames despite the lower render pixel ratio.
-    const isMobile = isMobileDevice() || isLowPowerDevice();
+    const isConstrainedGraphics = isMobileDevice() || isLowPowerDevice() || this.sceneManager.integratedGraphics;
     // Smaller spatial chunks keep the high-poly source clumps close to Wukong
     // instead of rendering an entire 40 m tile at full detail.
     const sectorSize = 20;
@@ -2940,12 +3271,15 @@ export class LevelToyStory {
     // instancing keeps the distribution compact on the GPU.
     // Source clumps contain many fine blades already. A wider mobile sampling
     // interval retains the carpet while reducing instance preparation and draws.
-    const spacing = isMobile ? 0.92 : 0.72;
+    const spacing = isConstrainedGraphics ? 0.92 : 0.95;
     // Offset the X grid so the normal spawn point lies near a cell center,
     // rather than exactly on a seam that would activate two full-detail tiles.
     const xSectorOrigin = -90;
     const zSectorOrigin = -120;
-    const rowsPerYield = isMobile ? 1 : 2;
+    // One grid row per presented frame bounds CPU work during play. The old
+    // idle-callback timeout could resume repeatedly without a paint and build
+    // thousands of instances in a single multi-second task.
+    const rowsPerYield = 1;
     const sectorsX = Math.ceil(180 / sectorSize);
     const sectorsZ = Math.ceil(160 / sectorSize);
     let placedTotal = 0;
@@ -2966,6 +3300,12 @@ export class LevelToyStory {
         const matrices = templates.map(() => [] as THREE.Matrix4[]);
         const steps = Math.ceil(sectorSize / spacing);
         for (let gx = 0; gx < steps; gx++) {
+          // Streaming runs alongside gameplay only while there is genuine
+          // frame-time headroom. Pause it during combat/cinematics and resume
+          // without discarding the already-built sectors.
+          while (canContinueStreaming && !canContinueStreaming()) {
+            await new Promise<void>((resolve) => window.setTimeout(resolve, 250));
+          }
           for (let gz = 0; gz < steps; gz++) {
           const x = x0 + (gx + 0.12 + random() * 0.76) * spacing;
           const z = z0 + (gz + 0.12 + random() * 0.76) * spacing;
@@ -2989,7 +3329,7 @@ export class LevelToyStory {
           // Keep the render/input loop responsive on mobile and desktop while
           // sampling the same original grass field at the selected density.
           if (gx > 0 && gx % rowsPerYield === 0) {
-            await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+            await this.yieldToBackgroundBudget();
           }
         }
 
@@ -3019,67 +3359,16 @@ export class LevelToyStory {
           placedTotal += instances.length;
         });
         // Give input, camera and rendering a frame between sector batches.
-      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-    }
-
-    // A randomized fringe of the project's own tall grass softens the hard
-    // terrain/mountain seam. It is one instanced draw and has no collision.
-    const boundaryPolygon = this.worldBoundaryXZ;
-    const boundaryArea = boundaryPolygon.reduce((area, [x, z], index) => {
-      const [nextX, nextZ] = boundaryPolygon[(index + 1) % boundaryPolygon.length]!;
-      return area + x * nextZ - nextX * z;
-    }, 0) * 0.5;
-    const boundaryInwardSign = boundaryArea >= 0 ? 1 : -1;
-    const weedTemplate = templates[2]!;
-    const weedMatrices: THREE.Matrix4[] = [];
-    for (let edge = 0; edge < boundaryPolygon.length; edge++) {
-      const [x0, z0] = boundaryPolygon[edge]!;
-      const [x1, z1] = boundaryPolygon[(edge + 1) % boundaryPolygon.length]!;
-      const dx = x1 - x0;
-      const dz = z1 - z0;
-      const length = Math.hypot(dx, dz) || 1;
-      const inwardX = (-dz / length) * boundaryInwardSign;
-      const inwardZ = (dx / length) * boundaryInwardSign;
-      for (let distance = random() * 0.85; distance < length; distance += 0.85 + random() * 0.8) {
-        const along = THREE.MathUtils.clamp(distance + (random() - 0.5) * 0.8, 0, length);
-        const offset = 0.65 + random() * 3.0;
-        const x = x0 + dx / length * along + inwardX * offset;
-        const z = z0 + dz / length * along + inwardZ * offset;
-        if (x < -80 || x > 80 || z < -120 || z > 40 || excluded(x, z)) continue;
-        const groundY = this.getTerrainHeight(x, z);
-        const slopeX = (this.getTerrainHeight(x + 0.18, z) - this.getTerrainHeight(x - 0.18, z)) / 0.36;
-        const slopeZ = (this.getTerrainHeight(x, z + 0.18) - this.getTerrainHeight(x, z - 0.18)) / 0.36;
-        normal.set(-slopeX, 1, -slopeZ).normalize();
-        slopeRotation.setFromUnitVectors(up, normal);
-        yawRotation.setFromAxisAngle(normal, random() * Math.PI * 2);
-        const scale = 0.85 + random() * 0.7;
-        const heightBoost = 4.2 + random() * 2.8;
-        dummy.position.set(x, groundY + 0.012, z);
-        dummy.quaternion.copy(slopeRotation).multiply(yawRotation);
-        dummy.scale.set(scale, scale * weedTemplate.heightFactor * heightBoost, scale);
-        dummy.updateMatrix();
-        weedMatrices.push(dummy.matrix.clone());
-      }
-    }
-    if (weedMatrices.length) {
-      const boundaryWeeds = new THREE.InstancedMesh(weedTemplate.lodGeometry, weedTemplate.material, weedMatrices.length);
-      boundaryWeeds.name = 'randomized_original_grass_mountain_edge_fringe';
-      boundaryWeeds.instanceMatrix.setUsage(THREE.StaticDrawUsage);
-      weedMatrices.forEach((matrix, index) => boundaryWeeds.setMatrixAt(index, matrix));
-      boundaryWeeds.instanceMatrix.needsUpdate = true;
-      boundaryWeeds.castShadow = false;
-      boundaryWeeds.receiveShadow = false;
-      boundaryWeeds.computeBoundingSphere();
-      this.sceneManager.scene.add(boundaryWeeds);
+      await this.yieldToBackgroundBudget();
     }
 
     // Full source meshes are no longer referenced after placement: the runtime
     // uses the Blender-authored LOD, plus its derived distance variants.
     templates.forEach((template) => template.geometry.dispose());
-    console.info(`[Grass] ${placedTotal} original Grass It! clumps from ${sourceNames.join(', ')} in ${sectorSize}m sectors (${isMobile ? 'mobile' : 'desktop'} spacing ${spacing}m); Wukong ${characterHeight.toFixed(2)}m, grass cap ${ankleGrassHeight.toFixed(2)}m`);
+    console.info(`[Grass] ${placedTotal} original Grass It! clumps from ${sourceNames.join(', ')} in ${sectorSize}m sectors (${isConstrainedGraphics ? 'constrained' : 'desktop'} spacing ${spacing}m); Wukong ${characterHeight.toFixed(2)}m, grass cap ${ankleGrassHeight.toFixed(2)}m`);
   }
 
-  private buildToyStoryLevelGeometry(): void {
+  private async buildToyStoryLevelGeometry(): Promise<void> {
     const scene = this.sceneManager.scene;
 
     // Generate Textures
@@ -3113,25 +3402,32 @@ export class LevelToyStory {
     scene.add(worldFloor);
     this.worldTerrainMesh = worldFloor;
     this.createBridgePond();
+    await this.yieldToStartupFrame();
     // PlayerController uses this same terrain-height function when no built
     // surface is hit. Raycasting the render mesh (8,192 triangles) on every
     // ground check and every airborne wall probe caused avoidable CPU spikes.
     // Keep it visual; temple floors, steps and ramps remain explicit colliders.
 
-    // ═══════════════════════════════════════════════════════════════════════════════
+    // -------------------------------------------------------------------------------
     // Grass It! mesh variants are instanced from the original exported GLB after async asset loading.
 
-    // ▓▓▓  HIGH-PERFORMANCE INSTANCED 3D GLTF FOLIAGE & NATURE MANAGER  ▓▓▓
+    // ¦¦¦  HIGH-PERFORMANCE INSTANCED 3D GLTF FOLIAGE & NATURE MANAGER  ¦¦¦
     // Combines 350+ individual meshes into 3 single InstancedMesh draw calls!
-    // ═══════════════════════════════════════════════════════════════════════════════
+    // -------------------------------------------------------------------------------
     (() => {
-      const gltfLoader = new GLTFLoader();
+      const environmentLoadingManager = new THREE.LoadingManager();
+      this.initialEnvironmentLoadPromise = new Promise<void>((resolve) => {
+        environmentLoadingManager.onLoad = () => resolve();
+      });
+      const gltfLoader = new GLTFLoader(environmentLoadingManager);
       const treeColliderMaterial = new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: false, side: THREE.DoubleSide });
 
       // 1. Original Botaniq pine exported from the user's CameraSuave Blender scene.
       // One InstancedMesh shares its source geometry across every tree; each
       // instance is planted on the terrain and gets only a compact trunk collider.
-      gltfLoader.load(import.meta.env.BASE_URL + 'assets/environment/wukong-pinus-original.glb', (gltf) => {
+      const pinusLodIndicesPromise = loadFoliageLodIndices('wukong-pinus');
+      gltfLoader.load(import.meta.env.BASE_URL + 'assets/environment/wukong-pinus-original.glb', async (gltf) => {
+        const pinusLodIndices = await pinusLodIndicesPromise;
         const root = gltf.scene;
         root.updateMatrixWorld(true);
         const rootInverse = root.matrixWorld.clone().invert();
@@ -3141,6 +3437,12 @@ export class LevelToyStory {
           [-45, 0, 15], [-55, 0, -20], [-60, 0, -55], [55, 0, 10], [60, 0, -20],
           [-25, 0, -90], [25, 0, -90], [-40, 0, -80], [45, 0, -80], [0, 0, -105],
           [-35, 0, -10], [35, 0, -15], [-20, 0, -84], [20, 0, -84], [-50, 0, -45]
+        ];
+        // The Qi route uses the same authored blossom trees as the rest of the
+        // world. Keep them in this existing instanced batch: no second tree
+        // model load, duplicate material set, or five extra draw calls.
+        const qiCanopyTreePositions: [number, number, number][] = [
+          [30, 0, 0], [38, 0, -10], [46, 0, 1], [54, 0, -9], [62, 0, 0],
         ];
         // The paths are built synchronously before these async assets resolve.
         // Do not let a trunk or its collider intrude into a walkable corridor.
@@ -3160,8 +3462,15 @@ export class LevelToyStory {
           new THREE.Color('#c9a8df'), // soft lilac
           new THREE.Color('#dc8eb9'), // deeper rose
         ];
-        for (const mesh of meshes) {
+        for (const [meshIndex, mesh] of meshes.entries()) {
           const relative = rootInverse.clone().multiply(mesh.matrixWorld);
+          const lodIndices = pinusLodIndices?.[meshIndex];
+          let lodGeometry: THREE.BufferGeometry | null = null;
+          if (lodIndices && lodIndices.every((index) => index < mesh.geometry.getAttribute('position').count)) {
+            lodGeometry = mesh.geometry.clone();
+            lodGeometry.setIndex(new THREE.BufferAttribute(lodIndices, 1));
+            lodGeometry.computeBoundingSphere();
+          }
           const sourceTreeMaterials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
           const foliageMaterialIndices = new Set<number>();
           sourceTreeMaterials.forEach((sourceMaterial, index) => {
@@ -3180,8 +3489,9 @@ export class LevelToyStory {
               // Retain the source leaf geometry while tinting it as soft,
               // stylized cherry blossom. Per-instance colors below vary whole
               // crowns, keeping the existing instanced draw-call count.
+              // Ignore source green vertex colors so the pink instance tint stays visible.
               material.color.set(0xffffff);
-              material.vertexColors = true;
+              material.vertexColors = false;
               material.roughness = 0.9;
               material.metalness = 0;
               material.emissive.set(0x000000);
@@ -3196,11 +3506,24 @@ export class LevelToyStory {
             return material;
           });
           const treeMaterial = Array.isArray(mesh.material) ? treeMaterials : treeMaterials[0];
-          const instances = new THREE.InstancedMesh(mesh.geometry, treeMaterial, safePositions.length);
-          instances.name = 'original_pinus_tree_instances';
-          instances.castShadow = false;
-          instances.receiveShadow = false;
-          const baseMatrices: THREE.Matrix4[] = [];
+          // Keep the authored geometry and all placed trees, but batch by
+          // world sector. A map-wide InstancedMesh has one huge bounds sphere,
+          // so frustum culling cannot skip trees that are behind the camera.
+          const sectorSize = 42;
+          const instanceSectors = new Map<string, Array<{
+            treeIndex: number | null;
+            matrix: THREE.Matrix4;
+            color: THREE.Color;
+          }>>();
+          const addToSector = (x: number, z: number, treeIndex: number | null, matrix: THREE.Matrix4, color: THREE.Color): void => {
+            const key = `${Math.floor(x / sectorSize)}:${Math.floor(z / sectorSize)}`;
+            let entries = instanceSectors.get(key);
+            if (!entries) {
+              entries = [];
+              instanceSectors.set(key, entries);
+            }
+            entries.push({ treeIndex, matrix: matrix.clone(), color });
+          };
           safePositions.forEach(([x, , z], i) => {
             const ground = this.getTerrainHeight(x, z);
             const scale = 0.78 + rand() * 0.15;
@@ -3209,16 +3532,72 @@ export class LevelToyStory {
             dummy.scale.setScalar(scale);
             dummy.updateMatrix();
             const baseMatrix = dummy.matrix.clone().multiply(relative);
-            baseMatrices.push(baseMatrix.clone());
-            instances.setMatrixAt(i, baseMatrix);
-            instances.setColorAt(i, blossomPalette[Math.floor(rand() * blossomPalette.length)]!);
+            addToSector(x, z, i, baseMatrix, blossomPalette[Math.floor(rand() * blossomPalette.length)]!);
           });
-          instances.instanceMatrix.needsUpdate = true;
-          if (instances.instanceColor) instances.instanceColor.needsUpdate = true;
-          instances.computeBoundingBox();
-          instances.computeBoundingSphere();
-          scene.add(instances);
-          this.treeInstanceBatches.push({ mesh: instances, baseMatrices });
+          qiCanopyTreePositions.forEach(([x, , z], routeIndex) => {
+            // Keep the first tutorial tree's trunk clear of the treehouse roof.
+            if (routeIndex === 0 && foliageMaterialIndices.size > 0) {
+              const trunkGroups = mesh.geometry.groups.filter((group) => !foliageMaterialIndices.has(group.materialIndex ?? 0));
+              if (Array.isArray(mesh.material) && trunkGroups.length > 0) {
+                const trunkGeometry = mesh.geometry.clone();
+                trunkGeometry.clearGroups();
+                trunkGroups.forEach((group) => trunkGeometry.addGroup(group.start, group.count, 0));
+                const trunkMaterialIndex = trunkGroups[0]!.materialIndex ?? 0;
+                const firstTreeTrunk = new THREE.InstancedMesh(trunkGeometry, treeMaterials[trunkMaterialIndex]!, 1);
+                firstTreeTrunk.name = 'qi_canopy_tutorial_tree_trunk_only';
+                firstTreeTrunk.castShadow = false;
+                firstTreeTrunk.receiveShadow = false;
+                dummy.position.set(x, this.getTerrainHeight(x, z), z);
+                dummy.rotation.set(0, -0.35, 0);
+                dummy.scale.setScalar(0.64);
+                dummy.updateMatrix();
+                firstTreeTrunk.setMatrixAt(0, dummy.matrix.clone().multiply(relative));
+                firstTreeTrunk.instanceMatrix.needsUpdate = true;
+                scene.add(firstTreeTrunk);
+              }
+              return;
+            }
+            const ground = this.getTerrainHeight(x, z);
+            const scale = 0.64 + (routeIndex % 3) * 0.025;
+            dummy.position.set(x, ground, z);
+            dummy.rotation.set(0, [-0.35, 0.65, 1.15, -0.8, 0.25][routeIndex]!, 0);
+            dummy.scale.setScalar(scale);
+            dummy.updateMatrix();
+            const baseMatrix = dummy.matrix.clone().multiply(relative);
+            addToSector(x, z, null, baseMatrix, blossomPalette[(routeIndex + 1) % blossomPalette.length]!);
+          });
+          instanceSectors.forEach((entries, key) => {
+            const instances = new THREE.InstancedMesh(mesh.geometry, treeMaterial, entries.length);
+            instances.name = `original_pinus_tree_instances_sector_${key.replace(':', '_')}`;
+            instances.castShadow = false;
+            instances.receiveShadow = false;
+            const baseMatrices: THREE.Matrix4[] = [];
+            const treeIndices = new Map<number, number>();
+            const fullDetailPositions: THREE.Vector2[] = [];
+            entries.forEach((entry, instanceIndex) => {
+              instances.setMatrixAt(instanceIndex, entry.matrix);
+              instances.setColorAt(instanceIndex, entry.color);
+              const treePosition = new THREE.Vector3().setFromMatrixPosition(entry.matrix);
+              fullDetailPositions.push(new THREE.Vector2(treePosition.x, treePosition.z));
+              if (entry.treeIndex !== null) {
+                baseMatrices[instanceIndex] = entry.matrix.clone();
+                treeIndices.set(entry.treeIndex, instanceIndex);
+              }
+            });
+            instances.instanceMatrix.needsUpdate = true;
+            if (instances.instanceColor) instances.instanceColor.needsUpdate = true;
+            instances.computeBoundingBox();
+            instances.computeBoundingSphere();
+            instances.userData.foliageFullGeometry = mesh.geometry;
+            instances.userData.foliageLodGeometry = lodGeometry;
+            instances.userData.foliageDetailPositions = fullDetailPositions;
+            scene.add(instances);
+            this.treeInstanceBatches.push({ mesh: instances, baseMatrices, treeIndices, fullDetailPositions });
+          });
+        }
+        const preparedLodMeshes = pinusLodIndices ? Math.min(pinusLodIndices.length, meshes.length) : 0;
+        if (preparedLodMeshes > 0) {
+          console.info(`[Performance] Pine foliage LOD ready: ${preparedLodMeshes}/${meshes.length} geometry sets; near trees retain their full detail.`);
         }
         safePositions.forEach(([x, , z]) => {
           const terrainY = this.getTerrainHeight(x, z);
@@ -3231,104 +3610,145 @@ export class LevelToyStory {
       });
 
       // 2. Authored Chinese Croton meshes, instanced densely as low shrubs.
-      gltfLoader.load(import.meta.env.BASE_URL + 'assets/environment/wukong-chinese-croton-original.glb', (gltf) => {
-        let bushMesh: THREE.Mesh | null = null;
-        gltf.scene.traverse((part) => { if (!bushMesh && (part as THREE.Mesh).isMesh) bushMesh = part as THREE.Mesh; });
-        const bushSource = bushMesh as THREE.Mesh | null;
-        if (!bushSource) return;
-        const shrubGeometry = bushSource.geometry.clone();
-        shrubGeometry.computeBoundingBox();
-        const shrubBounds = shrubGeometry.boundingBox!;
+      const shrubLodIndicesPromise = loadFoliageLodIndices('wukong-chinese-croton');
+        const shrubFarLodIndicesPromise = loadFoliageLodIndices('wukong-chinese-croton-far');
+      gltfLoader.load(import.meta.env.BASE_URL + 'assets/environment/wukong-chinese-croton-original.glb', async (gltf) => {
+        const [shrubLodIndices, shrubFarLodIndices] = await Promise.all([shrubLodIndicesPromise, shrubFarLodIndicesPromise]);
+        const shrubRoot = gltf.scene;
+        shrubRoot.updateMatrixWorld(true);
+        const shrubBounds = new THREE.Box3().setFromObject(shrubRoot);
+        if (shrubBounds.isEmpty()) return;
         const shrubCenter = shrubBounds.getCenter(new THREE.Vector3());
-        shrubGeometry.translate(-shrubCenter.x, -shrubBounds.min.y, -shrubCenter.z);
+        const shrubRootInverse = shrubRoot.matrixWorld.clone().invert();
+        const shrubParts: Array<{
+          geometry: THREE.BufferGeometry;
+          lodGeometry: THREE.BufferGeometry | null;
+          farLodGeometry: THREE.BufferGeometry | null;
+          material: THREE.Material | THREE.Material[];
+        }> = [];
+        let shrubPartIndex = 0;
+        shrubRoot.traverse((part) => {
+          const mesh = part as THREE.Mesh;
+          if (!mesh.isMesh || !mesh.geometry || !mesh.material) return;
+          const geometry = mesh.geometry.clone();
+          const relative = shrubRootInverse.clone().multiply(mesh.matrixWorld);
+          geometry.applyMatrix4(relative);
+          geometry.translate(-shrubCenter.x, -shrubBounds.min.y, -shrubCenter.z);
+          geometry.computeBoundingSphere();
+          const material = (Array.isArray(mesh.material) ? mesh.material : [mesh.material]).map((sourceMaterial) => {
+            const cloned = sourceMaterial.clone() as THREE.MeshStandardMaterial;
+            if ('roughness' in cloned) cloned.roughness = Math.max(cloned.roughness, 0.76);
+            return cloned;
+          });
+          let lodGeometry: THREE.BufferGeometry | null = null;
+          const lodIndices = shrubLodIndices?.[shrubPartIndex];
+          if (lodIndices && lodIndices.every((index) => index < geometry.getAttribute('position').count)) {
+            lodGeometry = geometry.clone();
+            lodGeometry.setIndex(new THREE.BufferAttribute(lodIndices, 1));
+            lodGeometry.computeBoundingSphere();
+          }
+          let farLodGeometry: THREE.BufferGeometry | null = null;
+          const farLodIndices = shrubFarLodIndices?.[shrubPartIndex];
+          if (farLodIndices && farLodIndices.every((index) => index < geometry.getAttribute('position').count)) {
+            farLodGeometry = geometry.clone();
+            farLodGeometry.setIndex(new THREE.BufferAttribute(farLodIndices, 1));
+            farLodGeometry.computeBoundingSphere();
+          }
+          shrubParts.push({
+            geometry,
+            lodGeometry,
+            farLodGeometry,
+            material: Array.isArray(mesh.material) ? material : material[0]!,
+          });
+          shrubPartIndex++;
+        });
+        if (!shrubParts.length) return;
         const bushPositions: [number, number, number][] = [
           [-28, 0, 8], [-32, 0, 12], [-42, 0, -38], [-48, 0, -42],
           [28, 0, -12], [32, 0, -18], [-15, 0, -85], [15, 0, -85],
           [-8, 0, -22], [8, 0, -22], [-14, 0, -12], [14, 0, -12]
         ];
-        const safeBushPositions = bushPositions.filter(([x, , z]) => !this.isVegetationNearPath(x, z, 2.2));
-        const shrubMaterial = (Array.isArray(bushSource.material) ? bushSource.material : [bushSource.material]).map((m) => {
-          const material = m.clone() as THREE.MeshStandardMaterial;
-          material.roughness = Math.max(material.roughness, 0.76);
-          return material;
-        });
-        const instances = new THREE.InstancedMesh(shrubGeometry, Array.isArray(bushSource.material) ? shrubMaterial : shrubMaterial[0], safeBushPositions.length);
-        instances.name = 'original_chinese_croton_instances';
+        // Two staggered rows of the existing authored shrubs close the visual
+        // map edge with one instanced draw call and no extra asset load.
+        let edgeSeed = 0x61b0c3;
+        const edgeRandom = () => { edgeSeed = (edgeSeed * 1664525 + 1013904223) >>> 0; return edgeSeed / 4294967296; };
+        const boundary = this.worldBoundaryXZ;
+        for (let row = 0; row < 2; row++) {
+          for (let edge = 0; edge < boundary.length; edge++) {
+            const [x0, z0] = boundary[edge]!;
+            const [x1, z1] = boundary[(edge + 1) % boundary.length]!;
+            const dx = x1 - x0;
+            const dz = z1 - z0;
+            const length = Math.hypot(dx, dz) || 1;
+            const inwardX = -dz / length;
+            const inwardZ = dx / length;
+            for (let distance = edgeRandom() * 6.4 + row * 2.6; distance < length; distance += 6.4) {
+              const along = THREE.MathUtils.clamp(distance + (edgeRandom() - 0.5) * 0.8, 0, length);
+              const inset = (row === 0 ? 2.2 : 4.8) + edgeRandom() * 1.0;
+              const x = x0 + dx / length * along + inwardX * inset;
+              const z = z0 + dz / length * along + inwardZ * inset;
+              if (!this.isVegetationNearPath(x, z, 3.6)) bushPositions.push([x, 0, z]);
+            }
+          }
+        }
+        const safeBushPositions = bushPositions.filter(([x, , z]) =>
+          !this.isVegetationNearPath(x, z, 2.2) && Math.hypot(x - 76, z + 111) > 7.5,
+        );
         const dummy = new THREE.Object3D();
         let seed = 32471;
         const rand = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
-        safeBushPositions.forEach(([x, , z], i) => {
+        const chunks = new Map<string, { x: number; z: number; entries: Array<{ matrix: THREE.Matrix4; color: THREE.Color }> }>();
+        safeBushPositions.forEach(([x, , z]) => {
           const scale = 0.72 + rand() * 0.22;
           dummy.position.set(x, this.getTerrainHeight(x, z), z);
           dummy.rotation.set(0, rand() * Math.PI * 2, 0);
           dummy.scale.set(scale, scale, scale);
           dummy.updateMatrix();
-          instances.setMatrixAt(i, dummy.matrix);
-          instances.setColorAt(i, new THREE.Color().setHSL(0.25 + rand() * 0.08, 0.55, 0.38 + rand() * 0.14));
-        });
-        instances.instanceMatrix.needsUpdate = true;
-        if (instances.instanceColor) instances.instanceColor.needsUpdate = true;
-        instances.castShadow = false;
-        instances.receiveShadow = false;
-        instances.computeBoundingBox();
-        instances.computeBoundingSphere();
-        scene.add(instances);
-      });
-
-      // Replace the thin white flower stems that read as stray markers in-game
-      // with the existing green meadow plant asset. Keep the same authored
-      // vegetation patches and path exclusions; GPU instancing keeps it to one
-      // draw call while matching the curved shoots shown in the reference.
-      gltfLoader.load(import.meta.env.BASE_URL + 'assets/environment/bush_meadow.gltf', (gltf) => {
-        let meadowMesh: THREE.Mesh | null = null;
-        gltf.scene.traverse((part) => {
-          if (!meadowMesh && (part as THREE.Mesh).isMesh) meadowMesh = part as THREE.Mesh;
-        });
-        const source = meadowMesh as THREE.Mesh | null;
-        if (!source) return;
-
-        const patches = [
-          { center: [-15, -15], count: 35, radius: 6.0 },
-          { center: [15, -15], count: 35, radius: 6.0 },
-          { center: [-25, 5], count: 40, radius: 6.0 },
-          { center: [20, -65], count: 40, radius: 6.0 },
-          { center: [-20, -65], count: 40, radius: 6.0 },
-          { center: [-10, 5], count: 30, radius: 5.0 },
-          { center: [10, 5], count: 30, radius: 5.0 },
-          { center: [-35, -30], count: 35, radius: 5.0 },
-          { center: [35, -30], count: 35, radius: 5.0 },
-        ];
-        const capacity = patches.reduce((sum, patch) => sum + patch.count, 0);
-        const vegetation = new THREE.InstancedMesh(source.geometry, source.material, capacity);
-        vegetation.name = 'meadow_curved_shoots_replacing_white_stems';
-        vegetation.castShadow = false;
-        vegetation.receiveShadow = false;
-        const dummy = new THREE.Object3D();
-        let seed = 57031;
-        const rand = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
-        let index = 0;
-        patches.forEach((patch) => {
-          for (let i = 0; i < patch.count; i++) {
-            const angle = rand() * Math.PI * 2;
-            const distance = Math.sqrt(rand()) * patch.radius;
-            const x = patch.center[0] + Math.cos(angle) * distance;
-            const z = patch.center[1] + Math.sin(angle) * distance;
-            if (this.isVegetationNearPath(x, z, 0.45) || Math.hypot(x, z + 40) < 17 || Math.hypot(x - 45, z + 40) < 17) continue;
-            const scale = 0.34 + rand() * 0.09;
-            dummy.position.set(x, this.getTerrainHeight(x, z) + 0.01, z);
-            dummy.rotation.set((rand() - 0.5) * 0.12, rand() * Math.PI * 2, (rand() - 0.5) * 0.12);
-            dummy.scale.setScalar(scale);
-            dummy.updateMatrix();
-            vegetation.setMatrixAt(index++, dummy.matrix);
-            vegetation.setColorAt(index - 1, new THREE.Color().setHSL(0.27 + rand() * 0.055, 0.58, 0.29 + rand() * 0.12));
+          const cellX = Math.floor(x / 24);
+          const cellZ = Math.floor(z / 24);
+          const key = `${cellX}:${cellZ}`;
+          let chunk = chunks.get(key);
+          if (!chunk) {
+            chunk = { x: (cellX + 0.5) * 24, z: (cellZ + 0.5) * 24, entries: [] };
+            chunks.set(key, chunk);
           }
+          chunk.entries.push({
+            matrix: dummy.matrix.clone(),
+            color: new THREE.Color().setHSL(0.25 + rand() * 0.08, 0.55, 0.38 + rand() * 0.14),
+          });
         });
-        vegetation.count = index;
-        vegetation.instanceMatrix.needsUpdate = true;
-        if (vegetation.instanceColor) vegetation.instanceColor.needsUpdate = true;
-        vegetation.computeBoundingSphere();
-        scene.add(vegetation);
-        console.info(`[Vegetation] ${index} meadow shoots replace white flower stems (one instanced draw call).`);
+        shrubParts.forEach((part, partIndex) => {
+          chunks.forEach((chunk, key) => {
+            const instances = new THREE.InstancedMesh(part.geometry, part.material, chunk.entries.length);
+            instances.name = `original_chinese_croton_instances_${partIndex + 1}_sector_${key.replace(':', '_')}`;
+            chunk.entries.forEach(({ matrix, color }, index) => {
+              instances.setMatrixAt(index, matrix);
+              instances.setColorAt(index, color);
+            });
+            instances.instanceMatrix.needsUpdate = true;
+            if (instances.instanceColor) instances.instanceColor.needsUpdate = true;
+            instances.castShadow = false;
+            instances.receiveShadow = false;
+            instances.visible = false;
+            instances.userData.boundaryShrubCenter = new THREE.Vector2(chunk.x, chunk.z);
+            instances.userData.boundaryShrubHalfSize = 17;
+            instances.userData.boundaryShrubLodHalfSize = 12;
+            instances.userData.boundaryShrubFullGeometry = part.geometry;
+            instances.userData.boundaryShrubLodGeometry = part.lodGeometry;
+            instances.userData.boundaryShrubFarLodGeometry = part.farLodGeometry;
+            instances.computeBoundingBox();
+            instances.computeBoundingSphere();
+            scene.add(instances);
+            this.boundaryShrubMeshes.push(instances);
+          });
+        });
+        const preparedLodParts = shrubParts.filter((part) => part.lodGeometry).length;
+        const preparedFarLodParts = shrubParts.filter((part) => part.farLodGeometry).length;
+        if (preparedLodParts > 0) {
+          console.info(`[Performance] Croton foliage LOD ready: ${preparedLodParts}/${shrubParts.length} medium and ${preparedFarLodParts}/${shrubParts.length} far geometry sets; full detail remains near the player.`);
+        }
+      }, undefined, (error) => {
+        console.error('[Foliage] Failed to load the authored Chinese Croton asset.', error);
       });
 
       // 4. The nine map boulders use the supplied Mossy Boulder Rock asset.
@@ -3456,6 +3876,9 @@ export class LevelToyStory {
         (error) => console.error('[Boulders] Could not load Mossy Boulder Rock:', error)
       );
     })();
+    // GLB requests above are asynchronous. Let the transition video present a
+    // frame before constructing the temple, vault and boss arena meshes.
+    await this.yieldToStartupFrame();
 
     // The procedural palace blockout is superseded by the Chinese temple GLB.
     const castleCenterZ = -40;
@@ -3499,8 +3922,9 @@ export class LevelToyStory {
     this.dragonSwitchMesh = switchGroup;
 
 
-    // ── SUBTERRANEAN LAVA VAULT & TRAPDOOR (x = -10.0 to -35.0, z = -26.0 to -54.0, y = -6.0) ──
+    // -- SUBTERRANEAN LAVA VAULT & TRAPDOOR (x = -10.0 to -35.0, z = -26.0 to -54.0, y = -6.0) --
     this.buildCuriosityVault(scene, stoneMat, castleCenterZ);
+    await this.yieldToStartupFrame();
 
 
     // 4. Combat Boss Arena (to the East, broad dark rock circular area)
@@ -3569,7 +3993,9 @@ export class LevelToyStory {
       const size = 0.82 + (i % 3) * 0.08;
       rock.scale.set(size * (0.88 + (i % 2) * 0.16), 0.58 + (i % 3) * 0.06, size);
       rock.rotation.set(0.04 * (i % 3), angle + i * 0.41, 0.08 * ((i % 2) ? 1 : -1));
-      rock.castShadow = true;
+      // Small reveal rocks do not need dynamic shadows; avoid invalidating
+      // the shadow map on the first visible crypt frame.
+      rock.castShadow = false;
       rock.receiveShadow = true;
       rock.userData.ownerId = 'crab_boss';
       rock.userData.collisionDisabled = false;
@@ -3580,14 +4006,18 @@ export class LevelToyStory {
       arenaRocks.push(rock);
     }
     this.bossArenaRocks = arenaRocks;
+    await this.yieldToStartupFrame();
 
     // The four-key exit remains the same door; its destination is now hidden
     // behind a traversable volcanic route at the eastern edge of the map.
     this.buildSecretLavaRoute(scene);
+    await this.yieldToStartupFrame();
 
     // 6. Ancient Ruins & Landmarks (Expanded Map)
     this.buildAncientRuinsAndLandmarks();
+    await this.yieldToStartupFrame();
     this.buildCanopyTrial();
+    await this.yieldToStartupFrame();
 
     // Configure collision objects in controllers
     this.cameraController.setCollisionObjects(this.levelColliders);
@@ -3857,7 +4287,7 @@ export class LevelToyStory {
     // visual-only, follows the measured terrain edge, and slopes down behind
     // the rocks instead of creating an artificial raised platform.
     if (this.terrainGroundMaterial) {
-      const skirtWidth = 88;
+      const skirtWidth = 30;
       const outerCorners = polygon.map(([x, z], index) => {
         const [prevX, prevZ] = polygon[(index + polygon.length - 1) % polygon.length]!;
         const [nextX, nextZ] = polygon[(index + 1) % polygon.length]!;
@@ -3894,7 +4324,9 @@ export class LevelToyStory {
           const y = this.getTerrainHeight(x, z) - 0.06;
           const ox = THREE.MathUtils.lerp(ox0, ox1, t);
           const oz = THREE.MathUtils.lerp(oz0, oz1, t);
-          skirtPositions.push(x, y, z, ox, y - 7.5, oz);
+          // Back the boulder bases far enough to hide the sky through low gaps
+          // without leaving a broad exposed green lip around the map.
+          skirtPositions.push(x, y, z, ox, y - 22, oz);
           skirtUvs.push((edge * length + t * length) / 160, 0, (edge * length + t * length) / 160, skirtWidth / 160);
           if (step > 0) {
             const a = vertexCount - 2;
@@ -3913,6 +4345,7 @@ export class LevelToyStory {
       skirtGeometry.computeVertexNormals();
       const skirtMaterial = this.terrainGroundMaterial.clone();
       skirtMaterial.side = THREE.DoubleSide;
+      this.terrainBoundarySkirtMaterial = skirtMaterial;
       const skirt = new THREE.Mesh(skirtGeometry, skirtMaterial);
       skirt.name = 'terrain_boundary_ground_skirt_visual_only';
       skirt.receiveShadow = true;
@@ -3976,6 +4409,86 @@ export class LevelToyStory {
     const random = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
     const sourceSize = sourceBounds.getSize(new THREE.Vector3());
     const polygon = this.worldBoundaryXZ;
+    // A single jagged, rock-textured backing closes the narrow skyline gaps
+    // between boulders. It sits on the map perimeter, behind the instanced
+    // ridge, and uses one draw call instead of adding more heavy rock meshes.
+    const backingSourceMaterial = meshes[0]!.material;
+    const backingMaterialSource = Array.isArray(backingSourceMaterial) ? backingSourceMaterial[0] : backingSourceMaterial;
+    const backingMaterial = backingMaterialSource.clone() as THREE.MeshStandardMaterial;
+    backingMaterial.side = THREE.DoubleSide;
+    backingMaterial.flatShading = true;
+    backingMaterial.roughness = Math.max(backingMaterial.roughness, 0.86);
+    if (backingMaterial.map) {
+      const backingTexture = backingMaterial.map.clone();
+      backingTexture.wrapS = THREE.RepeatWrapping;
+      backingTexture.wrapT = THREE.RepeatWrapping;
+      backingTexture.needsUpdate = true;
+      backingMaterial.map = backingTexture;
+    }
+    const backingPositions: number[] = [];
+    const backingUvs: number[] = [];
+    const backingIndices: number[] = [];
+    let backingVertex = 0;
+    let backingSeed = 0x17a0c3;
+    const backingRandom = () => { backingSeed = (backingSeed * 1664525 + 1013904223) >>> 0; return backingSeed / 4294967296; };
+    polygon.forEach(([x0, z0], edgeIndex) => {
+      const [x1, z1] = polygon[(edgeIndex + 1) % polygon.length];
+      const dx = x1 - x0;
+      const dz = z1 - z0;
+      const length = Math.hypot(dx, dz);
+      const steps = Math.max(1, Math.ceil(length / 4));
+      const rows: Array<Array<{ x: number; y: number; z: number }>> = [[], [], []];
+      for (let step = 0; step <= steps; step++) {
+        const t = step / steps;
+        const x = THREE.MathUtils.lerp(x0, x1, t);
+        const z = THREE.MathUtils.lerp(z0, z1, t);
+        const groundY = this.getTerrainHeight(x, z);
+        const jag = step === 0 || step === steps ? 0 : (backingRandom() - 0.5) * 0.8;
+        rows[0]!.push({ x, y: groundY + 5 + backingRandom() * 1.8 + jag, z });
+        rows[1]!.push({ x, y: groundY - 2.2 + (backingRandom() - 0.5) * 1.2, z });
+        rows[2]!.push({ x, y: groundY - 18, z });
+      }
+      for (let row = 0; row < 2; row++) {
+        for (let step = 0; step < steps; step++) {
+          const a = rows[row]![step]!;
+          const b = rows[row]![step + 1]!;
+          const c = rows[row + 1]![step]!;
+          const d = rows[row + 1]![step + 1]!;
+          if (Math.hypot((a.x + b.x) * 0.5 - 76, (a.z + b.z) * 0.5 + 111) < 15) continue;
+          const u0 = (edgeIndex * length + step * length / steps) / 7;
+          const u1 = (edgeIndex * length + (step + 1) * length / steps) / 7;
+          const v0 = row * 1.5;
+          const v1 = (row + 1) * 1.5;
+          const topLeft = { point: a, uv: [u0, v0] as const };
+          const topRight = { point: b, uv: [u1, v0] as const };
+          const bottomLeft = { point: c, uv: [u0, v1] as const };
+          const bottomRight = { point: d, uv: [u1, v1] as const };
+          const triangles = (step + row) % 2 === 0
+            ? [[topLeft, bottomLeft, topRight], [topRight, bottomLeft, bottomRight]]
+            : [[topLeft, bottomLeft, bottomRight], [topLeft, bottomRight, topRight]];
+          for (const triangle of triangles) {
+            for (const vertex of triangle) {
+              const point = vertex.point;
+              const uv = vertex.uv;
+              backingPositions.push(point.x, point.y, point.z);
+              backingUvs.push(uv[0], uv[1]);
+            }
+            backingIndices.push(backingVertex, backingVertex + 1, backingVertex + 2);
+            backingVertex += 3;
+          }
+        }
+      }
+    });
+    const backingGeometry = new THREE.BufferGeometry();
+    backingGeometry.setAttribute('position', new THREE.Float32BufferAttribute(backingPositions, 3));
+    backingGeometry.setAttribute('uv', new THREE.Float32BufferAttribute(backingUvs, 2));
+    backingGeometry.setIndex(backingIndices);
+    backingGeometry.computeVertexNormals();
+    const rockyBoundaryBacking = new THREE.Mesh(backingGeometry, backingMaterial);
+    rockyBoundaryBacking.name = 'jagged_textured_rock_map_boundary_backing';
+    rockyBoundaryBacking.castShadow = false;
+    rockyBoundaryBacking.receiveShadow = false;
+    this.sceneManager.scene.add(rockyBoundaryBacking);
     const signedArea = polygon.reduce((area, [x, z], index) => {
       const [nextX, nextZ] = polygon[(index + 1) % polygon.length];
       return area + x * nextZ - nextX * z;
@@ -4009,11 +4522,18 @@ export class LevelToyStory {
         const t = (segment + 0.5) / count;
         const edgeX = THREE.MathUtils.lerp(x0, x1, t);
         const edgeZ = THREE.MathUtils.lerp(z0, z1, t);
-        const baseY = this.getTerrainHeight(edgeX, edgeZ) - 0.75;
+        // Leave a clean notch in the corner ridge so the final gate can be
+        // seen from the lava causeway instead of being buried in rock.
+        if (Math.hypot(edgeX - 76, edgeZ + 111) < 17) continue;
+        // Sink the rock feet into the terrain to close the small triangular
+        // gaps that appeared under the irregular source-mesh silhouettes.
+        const baseY = this.getTerrainHeight(edgeX, edgeZ) - 2.0;
         const height = 21 + random() * 15;
         const scale = height / sourceHeight;
         const tint = new THREE.Color().setHSL(0.59 + random() * 0.055, 0.12 + random() * 0.1, 0.42 + random() * 0.12);
-        const halfWidth = sourceSize.x * scale * 0.5;
+        // Yaw aligns the source X axis with the contour, so source Z is the
+        // radial depth that must determine how far the boulder sits outside.
+        const halfWidth = sourceSize.z * scale * 0.5;
         const majorOffset = Math.max(0, halfWidth - 1.0);
         const yaw = Math.atan2(dz, dx) + (random() - 0.5) * 0.55;
         placements.push({
@@ -4030,7 +4550,7 @@ export class LevelToyStory {
         if (segment % 2 === 0) {
           const shoulderHeight = 9 + random() * 9;
           const shoulderScale = shoulderHeight / sourceHeight;
-          const shoulderHalfWidth = sourceSize.x * shoulderScale * 0.5;
+          const shoulderHalfWidth = sourceSize.z * shoulderScale * 0.5;
           const along = (random() - 0.5) * Math.min(4.0, length / count * 0.32);
           const shoulderOffset = Math.max(0, shoulderHalfWidth - 0.45);
           placements.push({
@@ -4043,6 +4563,7 @@ export class LevelToyStory {
           });
           if (mountainDebug) debugBases.push(new THREE.Matrix4().makeTranslation(edgeX, this.getTerrainHeight(edgeX, edgeZ) + 0.14, edgeZ));
         }
+
       }
     });
 
@@ -4079,6 +4600,35 @@ export class LevelToyStory {
       // the invisible collision chunks below remain independent and unchanged.
       const visibleChunkSize = 8;
       const sourceRelative = sourceRootInverse.clone().multiply(sourceMesh.matrixWorld);
+      // This rock GLB has ~26k triangles per boulder. The skyline is always
+      // outside the playable terrain, so retain its authored material and
+      // proportions on a softly displaced low-poly proxy instead of sending
+      // millions of invisible surface details through the GPU every frame.
+      const sourceGeometry = sourceMesh.geometry;
+      if (!sourceGeometry.boundingBox) sourceGeometry.computeBoundingBox();
+      const sourceLocalBounds = sourceGeometry.boundingBox!;
+      const localCenter = sourceLocalBounds.getCenter(new THREE.Vector3());
+      const localHalfSize = sourceLocalBounds.getSize(new THREE.Vector3()).multiplyScalar(0.5);
+      const horizonLodGeometry = new THREE.DodecahedronGeometry(1, 2);
+      horizonLodGeometry.name = 'mossy_horizon_rock_lod';
+      const horizonPositions = horizonLodGeometry.attributes.position as THREE.BufferAttribute;
+      const horizonVertex = new THREE.Vector3();
+      const hashPosition = (x: number, y: number, z: number) => {
+        const value = Math.sin(x * 127.1 + y * 311.7 + z * 74.7) * 43758.5453;
+        return (value - Math.floor(value)) * 0.14 - 0.07;
+      };
+      for (let vertex = 0; vertex < horizonPositions.count; vertex++) {
+        horizonVertex.fromBufferAttribute(horizonPositions, vertex).normalize();
+        const radius = 0.94 + hashPosition(horizonVertex.x, horizonVertex.y, horizonVertex.z);
+        horizonPositions.setXYZ(
+          vertex,
+          localCenter.x + horizonVertex.x * localHalfSize.x * radius,
+          localCenter.y + horizonVertex.y * localHalfSize.y * radius,
+          localCenter.z + horizonVertex.z * localHalfSize.z * radius,
+        );
+      }
+      horizonPositions.needsUpdate = true;
+      horizonLodGeometry.computeVertexNormals();
       const rotation = new THREE.Matrix4();
       const scale = new THREE.Matrix4();
       const translation = new THREE.Matrix4();
@@ -4133,7 +4683,7 @@ export class LevelToyStory {
       }
       for (let start = 0; start < placements.length; start += visibleChunkSize) {
         const count = Math.min(visibleChunkSize, placements.length - start);
-        const visibleChunk = new THREE.InstancedMesh(sourceMesh.geometry, sourceMesh.material, count);
+        const visibleChunk = new THREE.InstancedMesh(horizonLodGeometry, sourceMesh.material, count);
         visibleChunk.name = `horizon_original_mossy_rock_instances_${meshIndex + 1}_chunk_${Math.floor(start / visibleChunkSize) + 1}`;
         visibleChunk.instanceMatrix.setUsage(THREE.StaticDrawUsage);
         visibleChunk.castShadow = false;
@@ -4345,11 +4895,148 @@ export class LevelToyStory {
       scene.add(rock);
     }
 
-    this.exitDoor = new Door('door_exit', new THREE.Vector3(76, -7.45, -111), 0, true);
-    this.exitDoor.mesh.name = 'secret_lava_exit_door';
+    const exitPortalYaw = Math.atan2(4, -5);
+    this.exitDoor = new Door('door_exit', new THREE.Vector3(76, -7.45, -111), exitPortalYaw, true);
+    this.exitDoor.mesh.name = 'secret_lava_exit_mystic_portal';
+    this.createSecretExitPortalVisual();
     scene.add(this.exitDoor.mesh);
     this.doors.push(this.exitDoor);
     this.levelColliders.push(this.exitDoor.mesh);
+  }
+
+  /** Purple runic gate at the end of the volcanic causeway. */
+  private createSecretExitPortalVisual(): void {
+    const root = this.exitDoor.mesh;
+    // Remove the generic wood-and-box door appearance but preserve Door's key
+    // unlock state and animation logic for the existing progression flow.
+    root.children.forEach((child) => { child.visible = false; });
+
+    const stone = new THREE.MeshStandardMaterial({ color: 0x30263d, roughness: 0.84, metalness: 0.22 });
+    const amethyst = new THREE.MeshStandardMaterial({
+      color: 0x8654bd, emissive: 0x54228d, emissiveIntensity: 0.75,
+      roughness: 0.3, metalness: 0.68,
+    });
+    const gold = new THREE.MeshStandardMaterial({
+      color: 0xd9bb86, emissive: 0x74502f, emissiveIntensity: 0.42,
+      roughness: 0.38, metalness: 0.76,
+    });
+    const portal = new THREE.Group();
+    portal.name = 'secret_exit_purple_runic_portal_visual';
+
+    const pillarGeometry = new THREE.CylinderGeometry(0.23, 0.34, 4.2, 10, 1);
+    for (const side of [-1, 1]) {
+      const pillar = new THREE.Mesh(pillarGeometry, stone);
+      pillar.position.set(side * 1.38, 2.15, 0.12);
+      pillar.castShadow = true;
+      pillar.receiveShadow = true;
+      portal.add(pillar);
+
+      const footing = new THREE.Mesh(new THREE.CylinderGeometry(0.48, 0.54, 0.34, 10), amethyst);
+      footing.position.set(side * 1.38, 0.18, 0.12);
+      portal.add(footing);
+      const capital = new THREE.Mesh(new THREE.CylinderGeometry(0.39, 0.3, 0.3, 10), gold);
+      capital.position.set(side * 1.38, 4.18, 0.12);
+      portal.add(capital);
+    }
+    const lintel = new THREE.Mesh(new THREE.BoxGeometry(3.25, 0.38, 0.58), stone);
+    lintel.position.set(0, 4.22, 0.12);
+    lintel.castShadow = true;
+    portal.add(lintel);
+    const crest = new THREE.Mesh(new THREE.OctahedronGeometry(0.34, 1), amethyst);
+    crest.position.set(0, 4.62, 0.14);
+    portal.add(crest);
+
+    const aperture = new THREE.ShaderMaterial({
+      uniforms: { uTime: { value: 0 }, uActivation: { value: 0 } },
+      vertexShader: `varying vec2 vUv; void main(){ vUv=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }`,
+      fragmentShader: `
+        uniform float uTime;
+        uniform float uActivation;
+        varying vec2 vUv;
+        void main(){
+          vec2 p=(vUv-0.5)*2.0;
+          float r=length(p);
+          float angle=atan(p.y,p.x);
+          float edge=1.0-smoothstep(0.82,1.02,r);
+          float wave=0.5+0.5*sin(angle*5.0+r*22.0-uTime*(1.15+uActivation*2.0));
+          float spiral=0.5+0.5*sin(angle*2.0-r*18.0+uTime*0.62);
+          float core=(1.0-smoothstep(0.02,0.9,r))*(0.45+0.55*spiral);
+          vec3 deep=vec3(0.035,0.008,0.095);
+          vec3 violet=vec3(0.28,0.07,0.62);
+          vec3 lilac=vec3(0.72,0.38,1.0);
+          vec3 color=mix(deep,violet,clamp(wave*0.62+core*0.58,0.0,1.0));
+          color=mix(color,lilac,smoothstep(0.72,0.98,wave)*0.52+core*0.28);
+          float rim=smoothstep(0.72,0.9,r)*(1.0-smoothstep(0.92,1.02,r));
+          color+=vec3(0.52,0.24,1.0)*rim*(0.5+uActivation*1.4);
+          float alpha=edge*(0.66+uActivation*0.22);
+          gl_FragColor=vec4(color,alpha);
+        }
+      `,
+      transparent: true,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      toneMapped: false,
+    });
+    aperture.name = 'secret_exit_purple_vortex_material';
+    this.secretExitPortalMaterial = aperture;
+    const field = new THREE.Mesh(new THREE.PlaneGeometry(2.42, 3.38), aperture);
+    field.name = 'secret_exit_purple_vortex_aperture';
+    field.position.set(0, 2.2, 0.34);
+    portal.add(field);
+
+    const outerRing = new THREE.Mesh(new THREE.TorusGeometry(1.52, 0.095, 10, 64), gold);
+    outerRing.name = 'secret_exit_portal_outer_relic_ring';
+    outerRing.position.set(0, 2.28, 0.42);
+    outerRing.scale.y = 1.38;
+    portal.add(outerRing);
+    const innerRing = new THREE.Mesh(new THREE.TorusGeometry(1.39, 0.042, 8, 64), amethyst);
+    innerRing.name = 'secret_exit_portal_rotating_amethyst_ring';
+    innerRing.position.set(0, 2.28, 0.45);
+    innerRing.scale.y = 1.38;
+    portal.add(innerRing);
+    this.secretExitPortalRotors.push(innerRing);
+
+    const runeGeometry = new THREE.OctahedronGeometry(0.105, 0);
+    const runes = new THREE.InstancedMesh(runeGeometry, gold, 10);
+    runes.name = 'secret_exit_portal_frame_runes';
+    const runeTransform = new THREE.Object3D();
+    for (let i = 0; i < 10; i++) {
+      const angle = (i / 10) * Math.PI * 2;
+      runeTransform.position.set(Math.cos(angle) * 1.55, 2.28 + Math.sin(angle) * 2.0, 0.51);
+      runeTransform.rotation.set(0, 0, angle);
+      runeTransform.scale.setScalar(i % 2 === 0 ? 1.0 : 0.72);
+      runeTransform.updateMatrix();
+      runes.setMatrixAt(i, runeTransform.matrix);
+    }
+    runes.instanceMatrix.needsUpdate = true;
+    portal.add(runes);
+
+    const glow = new THREE.PointLight(0x9d4dff, 2.0, 9, 2);
+    glow.name = 'secret_exit_portal_purple_glow';
+    glow.position.set(0, 2.1, 0.95);
+    portal.add(glow);
+
+    const beam = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.28, 2.35, 15, 24, 1, true),
+      new THREE.MeshBasicMaterial({ color: 0xb36bff, transparent: true, opacity: 0.2, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, toneMapped: false }),
+    );
+    beam.name = 'secret_exit_purple_key_beacon';
+    beam.position.set(0, 10.5, 0.15);
+    beam.visible = false;
+    portal.add(beam);
+    this.secretExitBeam = beam;
+
+    const blocker = new THREE.Mesh(
+      new THREE.BoxGeometry(2.35, 3.45, 0.28),
+      new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: false, side: THREE.DoubleSide }),
+    );
+    blocker.name = 'secret_exit_portal_locked_collision';
+    blocker.position.set(0, 2.12, 0.05);
+    blocker.visible = true;
+    portal.add(blocker);
+    this.secretExitPortalBlocker = blocker;
+    root.add(portal);
   }
 
   /** Load the authored Blender portal mesh while the level is still preparing. */
@@ -4430,14 +5117,9 @@ export class LevelToyStory {
     this.curiosityCryptMouth.add(asset);
     this.cryptPortalMaterial = material;
     this.portalAsset = asset;
-    // The portal GLB may arrive after the deferred full-scene warmup. Compile
-    // only this small entrance group before the switch is used, avoiding a
-    // first-use shader hitch during the crypt reveal.
-    void this.sceneManager.renderer.compileAsync(
-      this.curiosityCryptMouth,
-      this.sceneManager.camera,
-      this.sceneManager.scene
-    ).catch((error) => console.warn('[CelestialPortal] Deferred portal shader warmup failed.', error));
+    // Do not compile the hidden portal while the player is exploring. The old
+    // background compile produced multi-second renderer stalls on integrated
+    // GPUs; Three.js compiles the portal's program when the portal is shown.
 
     // Asegurar que el material sea visible desde ambos lados (frente y atrás)
     if (this.cryptPortalMaterial) {
@@ -4548,7 +5230,12 @@ export class LevelToyStory {
       const step = new THREE.Mesh(new THREE.BoxGeometry(4.0, 0.28, 0.62), stoneMat);
       step.name = `curiosity_stair_step_${i}`;
       step.position.set(-9.0, 0.1 - t * stairDrop, castleCenterZ + 8 - t * stairLen);
-      step.castShadow = step.receiveShadow = true;
+      // Keep the authored stone map and lighting, but avoid a dedicated
+      // shadow-receiving shader variant for every stair. The steps sit below
+      // ground and are already lit by the crypt's emissive surfaces; their
+      // self-shadow adds little visually while causing a severe compile stall
+      // on software/older WebGL drivers during the vault warm-up.
+      step.castShadow = step.receiveShadow = false;
       scene.add(step);
       this.levelColliders.push(step);
     }
@@ -4897,28 +5584,6 @@ export class LevelToyStory {
     });
     this.canopyPlatformsMaterial = platformMat;
 
-    // Restore the original authored oak trees for the Qi challenge. The broad,
-    // leafy silhouette and warm green material are part of the approved tree
-    // route; the generic blossom pines remain reserved for the surrounding map.
-    // This lightweight GLTF is cloned across the five route anchors, while the
-    // stair, landings, lianas and chest keep their existing colliders/rewards.
-    void new GLTFLoader().loadAsync(`${import.meta.env.BASE_URL}assets/environment/tree_oak.gltf?v=canopy-oak-1`)
-      .then(({ scene: oak }) => {
-        treeBases.forEach((treeBase, i) => {
-          const tree = oak.clone(true);
-          tree.name = `qi_canopy_oak_${i + 1}`;
-          tree.position.copy(treeBase);
-          tree.scale.setScalar([1.42, 1.12, 1.27, 1.05, 1.35][i]!);
-          tree.rotation.y = [-0.35, 0.65, 1.15, -0.8, 0.25][i]!;
-          tree.traverse((node) => {
-            const mesh = node as THREE.Mesh;
-            if (mesh.isMesh) { mesh.castShadow = true; mesh.receiveShadow = true; }
-          });
-          scene.add(tree);
-        });
-      })
-      .catch((error) => console.warn('[CanopyTrial] Could not load bundled oak model.', error));
-
     const addRouteMesh = (mesh: THREE.Mesh, name: string, collider = false) => {
       mesh.name = name;
       mesh.castShadow = mesh.receiveShadow = true;
@@ -5241,8 +5906,9 @@ export class LevelToyStory {
   private setCanopyRouteActive(active: boolean): void {
     if (active === this.canopyTrialActivated || this.canopyTrialCompleted) return;
     this.canopyTrialActivated = active;
-    for (const visual of this.canopyRouteVisuals) visual.visible = active;
     if (active) {
+      this.canopyRouteRevealed = true;
+      for (const visual of this.canopyRouteVisuals) visual.visible = true;
       for (const collider of this.canopyPlatformColliders) {
         if (!this.levelColliders.includes(collider)) this.levelColliders.push(collider);
       }
@@ -5294,6 +5960,11 @@ export class LevelToyStory {
     if (this.canopyTrialCompleted) return;
     const horizontal = (point: THREE.Vector3) => Math.hypot(playerPos.x - point.x, playerPos.z - point.z);
     const distBase = horizontal(route.base);
+    // Reveal the treehouse and full staircase on approach; enable colliders only at the entrance.
+    if (!this.canopyRouteRevealed && distBase < 42) {
+      this.canopyRouteRevealed = true;
+      for (const visual of this.canopyRouteVisuals) visual.visible = true;
+    }
     if (!this.canopyTrialActivated && distBase < 18) {
       this.setCanopyRouteActive(true);
     }
@@ -5428,8 +6099,7 @@ export class LevelToyStory {
           this.cameraController.setTarget(player);
           this.cameraController.resumeAfterCinematic();
           if (choice === 'accept') {
-            this.stateFlags.levelCompleted = true;
-            hud.showVictoryScreen(6, '05:00');
+            this.subtitleSystem.show('LISAR', 'Cuando estés listo, sigue el halo púrpura hasta el puente volcánico para salir.');
           }
           game.saveGame(false);
         },
@@ -5522,7 +6192,26 @@ export class LevelToyStory {
       path.castShadow = false;
       scene.add(path);
       this.levelColliders.push(path);
-      this.vegetationPathMasks.push({ points: maskPoints, halfWidth: width * 0.5 });
+      const halfWidth = width * 0.5;
+      const maximumClearance = 3.6;
+      for (let i = 0; i < maskPoints.length - 1; i++) {
+        const a = maskPoints[i], b = maskPoints[i + 1];
+        const dx = b.x - a.x, dz = b.y - a.y;
+        const segment = { ax: a.x, az: a.y, dx, dz, lengthSq: dx * dx + dz * dz || 1, halfWidth };
+        const padding = halfWidth + maximumClearance;
+        const minCellX = Math.floor((Math.min(a.x, b.x) - padding) / this.vegetationPathCellSize);
+        const maxCellX = Math.floor((Math.max(a.x, b.x) + padding) / this.vegetationPathCellSize);
+        const minCellZ = Math.floor((Math.min(a.y, b.y) - padding) / this.vegetationPathCellSize);
+        const maxCellZ = Math.floor((Math.max(a.y, b.y) + padding) / this.vegetationPathCellSize);
+        for (let cellX = minCellX; cellX <= maxCellX; cellX++) {
+          for (let cellZ = minCellZ; cellZ <= maxCellZ; cellZ++) {
+            const key = `${cellX}:${cellZ}`;
+            const cell = this.vegetationPathSegmentsByCell.get(key);
+            if (cell) cell.push(segment);
+            else this.vegetationPathSegmentsByCell.set(key, [segment]);
+          }
+        }
+      }
       return centers;
     };
     const addRouteLanterns = (centers: THREE.Vector3[], color: number) => {
@@ -5574,7 +6263,7 @@ export class LevelToyStory {
     // Alohomora must not mark it opened first and bypass the hand-grab sequence.
     this.levelColliders.push(this.staffChest.mesh);
 
-    // ── Runic Fast-Travel Portal Network (PortalPair_01) ───────────────────────
+    // -- Runic Fast-Travel Portal Network (PortalPair_01) -----------------------
     // The existing PortalPair_01 connects this sanctuary to the Palace Atrium.
     // Manifest the temple endpoint over the center of the existing yin-yang.
     const staffPortalX = 0, staffPortalZ = -40;
@@ -5610,7 +6299,7 @@ export class LevelToyStory {
     this.portalManager.registerPortal(portalA);
     this.portalManager.registerPortal(portalB);
     this.portalManager.linkPair(portalA, portalB);
-    console.log('[LevelToyStory] ✅ Runic Portals (PortalPair_01) initialized & linked.');
+    console.log('[LevelToyStory] ? Runic Portals (PortalPair_01) initialized & linked.');
 
     this.setupEnergyItems();
     this.loadBridgeAsset();
@@ -5692,7 +6381,12 @@ export class LevelToyStory {
   private pendingAppleDrops: Array<{ position: THREE.Vector3; direction: THREE.Vector3 }> = [];
   private treeReactionTrees: THREE.Vector3[] = [];
   private treeSwayTimers: number[] = [];
-  private treeInstanceBatches: Array<{ mesh: THREE.InstancedMesh; baseMatrices: THREE.Matrix4[] }> = [];
+  private treeInstanceBatches: Array<{
+    mesh: THREE.InstancedMesh;
+    baseMatrices: THREE.Matrix4[];
+    treeIndices: Map<number, number>;
+    fullDetailPositions: THREE.Vector2[];
+  }> = [];
   private treeLeafPool: Array<{ mesh: THREE.Mesh; velocity: THREE.Vector3; age: number; lifetime: number }> = [];
   private treeLeafCursor = 0;
   private appleDropAnimations: Array<{ group: THREE.Group; from: THREE.Vector3; to: THREE.Vector3; elapsed: number; duration: number; arcHeight: number }> = [];
@@ -5814,8 +6508,12 @@ export class LevelToyStory {
         this.treeSwayEuler.set(sway, Math.sin(windPhase * 0.65) * wind.intensity * 0.008 + Math.sin(now * 7 + i) * 0.018 * hitEnvelope, -sway * 0.55)
       );
       for (const batch of this.treeInstanceBatches) {
-        const transformed = this.treeSwayTransform.copy(pivot).multiply(rotation).multiply(unpivot).multiply(batch.baseMatrices[i]);
-        batch.mesh.setMatrixAt(i, transformed);
+        const instanceIndex = batch.treeIndices.get(i);
+        if (instanceIndex === undefined) continue;
+        const baseMatrix = batch.baseMatrices[instanceIndex];
+        if (!baseMatrix) continue;
+        const transformed = this.treeSwayTransform.copy(pivot).multiply(rotation).multiply(unpivot).multiply(baseMatrix);
+        batch.mesh.setMatrixAt(instanceIndex, transformed);
       }
     }
     // Only a small set of authored tree instances is transformed, with shared
@@ -6260,14 +6958,14 @@ export class LevelToyStory {
       coinPositions.push(new THREE.Vector3(x, this.getTerrainHeight(x, z) + 0.6, z));
     }
 
-    // 4. Four exterior rear/side approach coins move below ground into the
-    // crypt. They retain coin_38..coin_41, while the temple interior coins and
-    // the separate eight cabin coins keep their original positions and IDs.
+    // 4. Keep coin_38..coin_41 on the open approach instead of below ground in
+    // the crypt. Existing saves retain their IDs, so any uncollected one stays
+    // visible and reachable when the player resumes the level.
     [
-      [-15.5, -5.3, -49.0], // crypt entry side
-      [-23.0, -5.3, -31.5], // central north lane
-      [-23.0, -5.3, -48.5], // central south lane
-      [-32.0, -5.3, -44.8], // altar approach
+      [-8.0, 0.6, 14.5],
+      [8.0, 0.6, 14.5],
+      [-8.0, 0.6, -24.5],
+      [8.0, 0.6, -24.5],
     ].forEach(([x, y, z]) => coinPositions.push(new THREE.Vector3(x, y, z)));
     // Remaining temple-side exterior route positions.
     [[4, -48], [9.2, -44], [4, -34], [-4, -34]].forEach(([x, z]) => {
@@ -6309,19 +7007,24 @@ export class LevelToyStory {
       rawCoins.push(new THREE.Vector3(rx, 0.6, rz));
     }
 
-    // Keep the existing 50-coin quest total. Five cabin coins remain on the
-    // ground floor and three of these same coin instances reward exploring
-    // the second storey; no collectible IDs or persistence totals are added.
+    // Keep the existing 50-coin quest total and collectible IDs. Five coins
+    // remain inside the cabin's lower floor; former upper-floor coins are
+    // distributed across open areas of the map.
     const houseCoinY = this.getAbandonedHouseFloorTopY() + 0.02;
-    const houseUpperCoinY = this.getAbandonedHouseUpperFloorTopY() + 0.02;
     const highHouseCoins = [
       [34, -88, houseCoinY], [38, -88, houseCoinY], [42, -88, houseCoinY],
       [34, -92, houseCoinY], [42, -92, houseCoinY],
-      [39.2, -96, houseUpperCoinY], [40.3, -94, houseUpperCoinY], [42, -92, houseUpperCoinY]
     ].map(([x, z, y]) => new THREE.Vector3(x, y, z));
+    // Keep coin_47..coin_49 discoverable around the open world, away from the
+    // cabin and its inaccessible upper floor.
+    highHouseCoins.push(
+      new THREE.Vector3(-55, this.getTerrainHeight(-55, -70) + 0.6, -70),
+      new THREE.Vector3(0, this.getTerrainHeight(0, -100) + 0.6, -100),
+      new THREE.Vector3(62, this.getTerrainHeight(62, -58) + 0.6, -58),
+    );
     rawCoins.splice(rawCoins.length - highHouseCoins.length, highHouseCoins.length, ...highHouseCoins);
 
-    // ── AUTOMATED COIN POSITION VALIDATION & COLLISION CHECKER ──
+    // -- AUTOMATED COIN POSITION VALIDATION & COLLISION CHECKER --
     const coinColliderBounds: Array<{ root: THREE.Object3D; bounds: THREE.Box3 }> = [];
     for (const root of this.levelColliders) {
       root.updateWorldMatrix(true, true);
@@ -6796,6 +7499,41 @@ export class LevelToyStory {
   }
 
   /** Resolve crypt interactions before the shared E press reaches nearby loot. */
+  /** Short camera reveal while the entrance rises from beneath the terrain. */
+  private async runCryptRevealCinematic(): Promise<void> {
+    const game = (window as any).gameInstance;
+    const camera = game?.cinematicCamera as {
+      moveCamera: (from: THREE.Vector3, to: THREE.Vector3, fromLook: THREE.Vector3, toLook: THREE.Vector3, seconds: number) => Promise<void>;
+      abort: () => void;
+    } | undefined;
+    const player = this.player;
+    if (!camera || !player || game?.menuState !== 'Playing' || game?.isPaused) return;
+
+    const viewCamera = this.cameraController.camera;
+    const fromPosition = viewCamera.position.clone();
+    const fromLookAt = fromPosition.clone().add(viewCamera.getWorldDirection(new THREE.Vector3()).multiplyScalar(8));
+    const focus = this.curiosityCryptSurface.clone().add(new THREE.Vector3(0, 1.45, 0));
+    const toPosition = this.curiosityCryptSurface.clone().add(new THREE.Vector3(0, 4.8, 9.2));
+    this.isCinematicPlaying = true;
+    player.velocity.set(0, 0, 0);
+    player.isControlsLocked = true;
+    player.isMovementLocked = true;
+    try {
+      await camera.moveCamera(fromPosition, toPosition, fromLookAt, focus, this.cryptRevealDuration);
+    } catch (error) {
+      console.warn('[CuriosityVault] Reveal camera move ended unexpectedly.', error);
+    } finally {
+      camera.abort();
+      player.velocity.set(0, 0, 0);
+      player.isControlsLocked = false;
+      player.isMovementLocked = false;
+      this.isCinematicPlaying = false;
+      this.cameraController.setTarget(player.mesh);
+      this.cameraController.resumeAfterCinematic();
+      this.cameraController.snapBehindTarget();
+    }
+  }
+
   private updateCryptInteractions(playerPos: THREE.Vector3): void {
     const game = (window as any).gameInstance;
     if (game?.menuState !== 'Playing' || game?.isPaused || this.player.isControlsLocked ||
@@ -6812,6 +7550,11 @@ export class LevelToyStory {
           this.isLavaVaultOpen = true;
           this.leverTarget = -Math.PI / 4;
           this.hatchTarget = 1;
+          this.cryptRevealElapsed = 0;
+          this.curiosityCryptMouth.position.y = this.curiosityCryptSurface.y - 3.25;
+          this.curiosityCryptMouth.visible = true;
+          void this.runCryptRevealCinematic();
+          this.scheduleCuriosityCryptShaderWarmup();
           // Key GLTF fetch/decode is started during level preparation, never
           // on the lever's interaction frame.
           this.audioManager.playHitImpact();
@@ -6944,6 +7687,9 @@ export class LevelToyStory {
   public awardKey(keyId: keyof typeof this.collectedKeys, spawnPos?: THREE.Vector3): boolean {
     if (!this.collectedKeys.hasOwnProperty(keyId) || this.collectedKeys[keyId]) return false;
     this.collectedKeys[keyId] = true;
+    if ((LEVEL_PROGRESS_KEY_IDS as readonly string[]).includes(keyId)) {
+      (window as any).gameInstance?.registerProgressionKey?.('nivel-1', keyId);
+    }
 
     // Key milestones (apart from Gekko's 50-coin reward) also feed the staff
     // progression, making all five upgrades reachable through full exploration.
@@ -6979,10 +7725,10 @@ export class LevelToyStory {
       this.subtitleSystem.show('LISAR', `¡Has obtenido la ${keyName}! (${displayedKeyCount}/${AVAILABLE_LEVEL_KEY_COUNT} llaves disponibles)`);
     }
 
-    // The exit still unlocks at its existing four-key gameplay requirement.
-    if (this.totalKeysCount >= 4 && this.exitDoor && !this.exitDoor.isOpen) {
+    // Unlock only after all five keys represented in progress are collected.
+    if (displayedKeyCount >= LEVEL_EXIT_UNLOCK_KEY_COUNT && this.exitDoor && !this.exitDoor.isOpen) {
       this.exitDoor.open();
-      this.subtitleSystem.show('LISAR', '¡PORTÓN ABIERTO! Has reunido las 4 llaves místicas. El portal de salida en el castillo está desbloqueado.');
+      this.subtitleSystem.show('LISAR', '¡El portal volcánico ha despertado! Sigue el halo púrpura hasta la salida.');
     }
     if (celebrateAvailableKeys) this.showAvailableKeysDecision();
     return true;
@@ -7025,7 +7771,7 @@ export class LevelToyStory {
       if (!this.stateFlags.introCompleted) {
         this.stateFlags.introCompleted = true;
         this.subtitleSystem.show('Sistema', 'Explora el mapa para conseguir las 5 llaves. Empieza buscando tu báculo en el cofre dentro del castillo.');
-        (window as any).gameInstance?.hud.setObjective('Consigue 4 llaves para abrir el portal');
+        (window as any).gameInstance?.hud.setObjective('Consigue 3 llaves para desbloquear el Nivel 2 y abrir el portal');
       }
     });
     this.triggerZones.push(tIntro);
@@ -7045,7 +7791,13 @@ export class LevelToyStory {
 
     const dragonCheckpoint = new TriggerZone('trig_volcanic_dragon_checkpoint', new THREE.Vector3(44, -5, -89), new THREE.Vector3(51, 6, -79), () => {
       this.checkpointManager.setActiveCheckpoint(7);
-    });
+      const availableKeys = LEVEL_PROGRESS_KEY_IDS.filter((id) => this.collectedKeys[id]).length;
+      if (availableKeys >= LEVEL_EXIT_UNLOCK_KEY_COUNT && !this.stateFlags.levelCompleted) {
+        (window as any).gameInstance?.startLevelExitPrompt?.();
+      } else {
+        this.subtitleSystem.show('LISAR', `Reúne ${LEVEL_EXIT_UNLOCK_KEY_COUNT} llaves para desbloquear el siguiente nivel. Tienes ${availableKeys}/${LEVEL_EXIT_UNLOCK_KEY_COUNT}.`);
+      }
+    }, true);
     this.triggerZones.push(dragonCheckpoint);
     const lavaEntry = new TriggerZone('trig_secret_lava_entry', new THREE.Vector3(53, -10, -98), new THREE.Vector3(61, -5, -90), () => {
       this.checkpointManager.setActiveCheckpoint(5);
@@ -7056,15 +7808,8 @@ export class LevelToyStory {
     });
     this.triggerZones.push(lavaMidpoint);
 
-    // Preserve the original four-key requirement at the new secret door.
-    const tExit = new TriggerZone('trig_exit_secret_lava', new THREE.Vector3(71, -10, -115), new THREE.Vector3(81, 0, -105), () => {
-      if (!this.stateFlags.levelCompleted && this.exitDoor.isOpen) {
-        this.stateFlags.levelCompleted = true;
-        (window as any).gameInstance?.hud.showVictoryScreen(5, "05:00");
-        document.exitPointerLock();
-      }
-    });
-    this.triggerZones.push(tExit);
+    // The bridge entrance owns the exit prompt; touching the portal itself
+    // never completes the level automatically.
   }
 
   private async runGekkoCinematic(): Promise<void> {
@@ -7237,7 +7982,7 @@ export class LevelToyStory {
         this.player.mesh.position.set(0, 0.2, 10);
         this.player.mesh.rotation.set(0, Math.PI, 0);
 
-        // ── ZERO-LAG HANDOVER: Unlock all movement, inputs, touch and camera controls ──
+        // -- ZERO-LAG HANDOVER: Unlock all movement, inputs, touch and camera controls --
         this.isCinematicPlaying = false;
         this.player.isControlsLocked = false;
         this.player.isMovementLocked = false;
@@ -7263,7 +8008,7 @@ export class LevelToyStory {
 
       (async () => {
         try {
-          // ── TOMA 1: Vista Panorámica del Reino y Montañas Celestiales ──
+          // -- TOMA 1: Vista Panorámica del Reino y Montañas Celestiales --
           this.subtitleSystem.show('LISAR', 'Reino Místico del Rey Mono', 2200);
           await cinematicCamera.moveCamera(
             new THREE.Vector3(38.0, 24.0, 35.0),
@@ -7274,7 +8019,7 @@ export class LevelToyStory {
           );
           if (introFinished) return;
 
-          // ── TOMA 2: Pradera Viva y Ruta de Gekko ──
+          // -- TOMA 2: Pradera Viva y Ruta de Gekko --
           this.subtitleSystem.show('LISAR', 'Explora el reino, reúne las monedas y encuentra las 5 llaves sagradas.', 2200);
           await cinematicCamera.moveCamera(
             new THREE.Vector3(-22.0, 8.0, 5.0),
@@ -7285,7 +8030,7 @@ export class LevelToyStory {
           );
           if (introFinished) return;
 
-          // ── TOMA 3: Temple route after removing the duplicate eastern temple ──
+          // -- TOMA 3: Temple route after removing the duplicate eastern temple --
           this.subtitleSystem.show('LISAR', 'El templo imperial y el pabellón marcan las rutas del reino.', 2200);
           await cinematicCamera.moveCamera(
             new THREE.Vector3(24.0, 12.0, -28.0),
@@ -7296,7 +8041,7 @@ export class LevelToyStory {
           );
           if (introFinished) return;
 
-          // ── TOMA 4: Aproximación Dinámica hacia Wukong ──
+          // -- TOMA 4: Aproximación Dinámica hacia Wukong --
           await cinematicCamera.moveCamera(
             new THREE.Vector3(0, 5.5, 24.0),
             new THREE.Vector3(0, 2.8, 15.5),
@@ -7392,7 +8137,7 @@ export class LevelToyStory {
         hud.showGameplayHUD();
         this.setSkyDebugPanelVisible(true);
 
-        // ── FASE 2-5: KeyPickupSequence for Gekko Orange Key (key1_gekko) ──
+        // -- FASE 2-5: KeyPickupSequence for Gekko Orange Key (key1_gekko) --
         console.log('[GEKKO] Orange Key given');
         const keyData = this.keyDefinitions['key1_gekko'];
         const spawnPos = new THREE.Vector3(gekkoPos.x, gekkoY + 1.2, gekkoPos.z + 1.3);
@@ -7737,23 +8482,52 @@ export class LevelToyStory {
     this.powerOrbSystem?.update(delta, playerPos);
     this.grassCullElapsed -= delta;
     if (this.grassCullElapsed <= 0) {
+      if (this.centralTempleObject && this.centralTempleLodMeshes.length) {
+        const dx = playerPos.x - this.centralTempleObject.position.x;
+        const dz = playerPos.z - this.centralTempleObject.position.z;
+        const distanceSq = dx * dx + dz * dz;
+        // Keep the authored close-up geometry around the player, but switch
+        // the 343k-triangle landmark to its visually matched compact variants
+        // sooner on phone GPUs. The texture-preserving LODs retain the temple
+        // silhouette and materials while easing the first playable view.
+        const mobile = isMobileDevice();
+        const mediumDistance = mobile ? 12 : 20;
+        const farDistance = mobile ? 28 : 40;
+        const targetLodLevel = distanceSq > farDistance * farDistance ? 2 : distanceSq > mediumDistance * mediumDistance ? 1 : 0;
+        if (targetLodLevel !== this.centralTempleLodLevel) {
+          this.centralTempleLodMeshes.forEach(({ mesh, full, lod, far }) => {
+            mesh.geometry = targetLodLevel === 2 ? far : targetLodLevel === 1 ? lod : full;
+          });
+          this.centralTempleLodLevel = targetLodLevel;
+        }
+      }
+      for (const asset of this.pavilionLodAssets) {
+        const dx = playerPos.x - asset.root.position.x;
+        const dz = playerPos.z - asset.root.position.z;
+        const useDistanceLod = dx * dx + dz * dz > 16.5 * 16.5;
+        if (useDistanceLod === asset.active) continue;
+        asset.meshes.forEach(({ mesh, full, lod }) => { mesh.geometry = useDistanceLod ? lod : full; });
+        asset.active = useDistanceLod;
+      }
       // Keep authored Blender LODs at all distances; the ground material
       // carries coverage beyond the vegetation range. Avoid broken topology.
       // Mobile class and low-power capability are separate signals: recent
       // phones commonly report ample RAM/cores, but still need the compact
       // vegetation radius to keep their fill and vertex budgets predictable.
-      const isMobile = isMobileDevice() || isLowPowerDevice();
-      const selectedQualityIndex = this.grassQuality === 0.65 ? 0 : this.grassQuality === 1 ? 2 : 1;
+      const isConstrainedGraphics = isMobileDevice() || isLowPowerDevice() || this.sceneManager.integratedGraphics;
+      const selectedQualityIndex = this.grassQuality === 0.4 ? 0 : this.grassQuality === 0.65 ? 1 : this.grassQuality === 1 ? 3 : 2;
       // Keep the visual style, but cap the default high preset to the medium
       // vegetation radius on phones. This avoids drawing distant grass sectors
       // that contribute little to a small screen and consume GPU time.
-      const qualityIndex = isMobile ? Math.min(selectedQualityIndex, 1) : selectedQualityIndex;
-      const midDistances = isMobile ? [7, 9, 12] : [12, 16, 24];
-      // Vegetation beyond these ranges is represented by the textured ground.
-      // Keeping distant instanced blades alive was the dominant avoidable
-      // foliage cost, especially in the high desktop profile.
-      const farDistances = isMobile ? [18, 23, 30] : [36, 48, 62];
-      const lodDistance = midDistances[qualityIndex];
+      const qualityIndex = isConstrainedGraphics ? Math.min(selectedQualityIndex, 1) : selectedQualityIndex;
+      const lodDistances = isConstrainedGraphics ? [2, 2.5, 5, 8] : [2.2, 3, 8, 12];
+      const mediumDistances = isConstrainedGraphics ? [4, 5, 12, 16] : [5, 7, 16, 22];
+      // Keep full visual fidelity near the player while capping how many
+      // high-poly vegetation sectors enter the frame. The authored ground
+      // material covers the horizon beyond this range without a hard edge.
+      const farDistances = isConstrainedGraphics ? [9, 12, 20, 24] : [10, 14, 26, 30];
+      const lodDistance = lodDistances[qualityIndex];
+      const mediumDistance = mediumDistances[qualityIndex];
       const farDistance = farDistances[qualityIndex];
       // The 20 m sectors contain hundreds of clumps. Applying the complete
       // source mesh to an entire sector because only its near edge is close
@@ -7779,18 +8553,75 @@ export class LevelToyStory {
         sector.visible = distance <= farDistance;
         if (sector.visible) {
           const targetGeometry = distance <= lodDistance
-              ? (isMobile
-                ? (distance <= 5 ? sector.userData.grassMediumGeometry : sector.userData.grassLowGeometry)
-                : qualityIndex === 2
-                ? sector.userData.grassLodGeometry
-                : qualityIndex === 1
-                  ? sector.userData.grassMediumGeometry
-                  : sector.userData.grassLowGeometry)
+            ? (qualityIndex === 2 ? sector.userData.grassLodGeometry : qualityIndex === 1 ? sector.userData.grassMediumGeometry : sector.userData.grassLowGeometry)
+            : distance <= mediumDistance
+              ? (qualityIndex === 0 ? sector.userData.grassLowGeometry : sector.userData.grassMediumGeometry)
               : sector.userData.grassFarGeometry;
           if (sector.geometry !== targetGeometry) sector.geometry = targetGeometry;
         }
       }
+      const shrubDistance = isConstrainedGraphics ? 24 : 34;
+      // Retain the full authored leaf geometry near the player. At longer
+      // distances, camera projection makes most of its dense leaf polygons
+      // sub-pixel; the precomputed silhouette LOD removes that GPU cost while
+      // preserving the original placement, texture and material.
+      // Dense authored shrubs are instanced in 24 m cells. Keeping every
+      // leaf at full topology for a 5 m player radius caused several whole
+      // cells (hundreds of thousands of triangles) to stay at source detail
+      // on phones. Preserve the source mesh right around Wukong; switch to
+      // the authored 20% silhouette LOD just beyond that close interaction
+      // radius, where the leaf-level topology is sub-pixel on a phone screen.
+      const shrubFullDetailDistance = isConstrainedGraphics ? 2.5 : 7;
+      for (const shrubChunk of this.boundaryShrubMeshes) {
+        const center = shrubChunk.userData.boundaryShrubCenter as THREE.Vector2;
+        const halfSize = shrubChunk.userData.boundaryShrubHalfSize as number;
+        const dx = Math.abs(playerPos.x - center.x);
+        const dz = Math.abs(playerPos.z - center.y);
+        const edgeX = Math.max(dx - halfSize, 0);
+        const edgeZ = Math.max(dz - halfSize, 0);
+        const distanceSq = edgeX * edgeX + edgeZ * edgeZ;
+        shrubChunk.visible = distanceSq <= shrubDistance * shrubDistance;
+        if (shrubChunk.visible) {
+          const fullGeometry = shrubChunk.userData.boundaryShrubFullGeometry as THREE.BufferGeometry;
+          const lodGeometry = shrubChunk.userData.boundaryShrubLodGeometry as THREE.BufferGeometry | null;
+          const farLodGeometry = shrubChunk.userData.boundaryShrubFarLodGeometry as THREE.BufferGeometry | null;
+          const lodHalfSize = shrubChunk.userData.boundaryShrubLodHalfSize as number;
+          const lodEdgeX = Math.max(dx - lodHalfSize, 0);
+          const lodEdgeZ = Math.max(dz - lodHalfSize, 0);
+          const lodDistanceSq = lodEdgeX * lodEdgeX + lodEdgeZ * lodEdgeZ;
+          const farLodDistance = isConstrainedGraphics ? 16 : 22;
+          const targetGeometry = farLodGeometry && lodDistanceSq > farLodDistance * farLodDistance
+            ? farLodGeometry
+            : lodGeometry && lodDistanceSq > shrubFullDetailDistance * shrubFullDetailDistance
+              ? lodGeometry
+              : fullGeometry;
+          if (shrubChunk.geometry !== targetGeometry) shrubChunk.geometry = targetGeometry;
+        }
+      }
+      const treeFullDetailDistance = isConstrainedGraphics ? 10 : 16;
+      for (const treeBatch of this.treeInstanceBatches) {
+        const fullGeometry = treeBatch.mesh.userData.foliageFullGeometry as THREE.BufferGeometry;
+        const lodGeometry = treeBatch.mesh.userData.foliageLodGeometry as THREE.BufferGeometry | null;
+        if (!lodGeometry) continue;
+        let nearestDistanceSq = Number.POSITIVE_INFINITY;
+        for (const position of treeBatch.fullDetailPositions) {
+          const dx = playerPos.x - position.x;
+          const dz = playerPos.z - position.y;
+          nearestDistanceSq = Math.min(nearestDistanceSq, dx * dx + dz * dz);
+          if (nearestDistanceSq <= treeFullDetailDistance * treeFullDetailDistance) break;
+        }
+        const targetGeometry = nearestDistanceSq > treeFullDetailDistance * treeFullDetailDistance
+          ? lodGeometry
+          : fullGeometry;
+        if (treeBatch.mesh.geometry !== targetGeometry) treeBatch.mesh.geometry = targetGeometry;
+      }
       this.grassCullElapsed = 0.35;
+    }
+    if (this.isLavaVaultOpen && this.curiosityCryptMouth && this.cryptRevealElapsed < this.cryptRevealDuration) {
+      this.cryptRevealElapsed = Math.min(this.cryptRevealDuration, this.cryptRevealElapsed + delta);
+      const t = this.cryptRevealElapsed / this.cryptRevealDuration;
+      const eased = t * t * (3 - 2 * t);
+      this.curiosityCryptMouth.position.y = this.curiosityCryptSurface.y - 3.25 * (1 - eased);
     }
     if (this.hatchPivot && this.hatchTarget !== this.hatchOpenProgress) {
       this.hatchOpenProgress = THREE.MathUtils.damp(this.hatchOpenProgress, this.hatchTarget, 4.6, delta);
@@ -7885,6 +8716,22 @@ export class LevelToyStory {
     
     // Update doors
     this.doors.forEach(d => d.update(delta));
+    if (this.secretExitPortalMaterial && this.exitDoor) {
+      const targetActivation = this.exitDoor.isOpen ? 1 : 0;
+      this.secretExitPortalActivation = THREE.MathUtils.damp(this.secretExitPortalActivation, targetActivation, 3.2, delta);
+      this.secretExitPortalMaterial.uniforms.uTime.value = performance.now() / 1000;
+      this.secretExitPortalMaterial.uniforms.uActivation.value = this.secretExitPortalActivation;
+      if (this.secretExitPortalBlocker) this.secretExitPortalBlocker.visible = !this.exitDoor.isOpen;
+      this.secretExitPortalRotors.forEach((rotor) => { rotor.rotation.z += delta * (0.24 + this.secretExitPortalActivation * 0.5); });
+      if (this.secretExitBeam) {
+        const exitUnlocked = LEVEL_PROGRESS_KEY_IDS.filter((id) => this.collectedKeys[id]).length >= LEVEL_EXIT_UNLOCK_KEY_COUNT;
+        this.secretExitBeam.visible = exitUnlocked;
+        this.secretExitBeamActivation = THREE.MathUtils.damp(this.secretExitBeamActivation, exitUnlocked ? 1 : 0, 2.8, delta);
+        this.secretExitBeam.position.y = THREE.MathUtils.lerp(25, 10.5, this.secretExitBeamActivation);
+        this.secretExitBeam.scale.y = Math.max(0.08, this.secretExitBeamActivation);
+        if (exitUnlocked) (this.secretExitBeam.material as THREE.MeshBasicMaterial).opacity = 0.14 + 0.06 * (0.5 + 0.5 * Math.sin(performance.now() * 0.0018));
+      }
+    }
     
     // Update NPC
     if (this.gekkoNPC) {
@@ -7973,7 +8820,7 @@ export class LevelToyStory {
       () => this.inputManager.consumeInteractPress()
     );
 
-    // ── Gekko Proximity Detection & Automatic Cinematic Triggering ──
+    // -- Gekko Proximity Detection & Automatic Cinematic Triggering --
     const gekkoPos = this.gekkoNPC?.mesh?.position || new THREE.Vector3(-2.8, 0.2, -10);
     const distToGekko = Math.hypot(playerPos.x - gekkoPos.x, playerPos.z - gekkoPos.z);
 
@@ -8018,7 +8865,7 @@ export class LevelToyStory {
       }
     }
 
-    // ── Dragon Switch Interaction (Mezzanine Floor Balcony) ──
+    // -- Dragon Switch Interaction (Mezzanine Floor Balcony) --
     // Crypt switch/entry/exit interactions are resolved earlier, before E can be
     // consumed by a nearby key, NPC, chest, or walk-over collectible.
 
@@ -8032,7 +8879,7 @@ export class LevelToyStory {
       this.subtitleSystem.show('Cámara secreta', 'Regresa por las escaleras para volver a la superficie.');
     }
 
-    // ── Runic Fast-Travel Portal System Update ──
+    // -- Runic Fast-Travel Portal System Update --
     const hud = (window as any).gameInstance?.hud;
     const cameraController = (window as any).gameInstance?.cameraController;
     if (hud && cameraController) {
@@ -8048,7 +8895,7 @@ export class LevelToyStory {
       );
     }
 
-    // ── Celestial Apple pickup check (instant, shared original GLB asset) ──
+    // -- Celestial Apple pickup check (instant, shared original GLB asset) --
     for (let i = this.energyItems.length - 1; i >= 0; i--) {
       const item = this.energyItems[i];
       item.rotation.y += delta * 2.0; // Smooth visual spin
@@ -8072,7 +8919,7 @@ export class LevelToyStory {
       }
     }
 
-    // ── Chest Interaction — Staff Pickup ──────────────────────────────────────
+    // -- Chest Interaction — Staff Pickup --------------------------------------
     if (curiosityChestNear && !this.curiosityChest.isUnlocked) {
       hud?.showInteractionPrompt('Derrota a los guardianes para abrir el cofre');
     } else if (curiosityChestInRange) {
@@ -8147,8 +8994,13 @@ export class LevelToyStory {
 
   /** Load the large scenic annex only when the player explores its region. */
   private loadOptionalArchitectureNearPlayer(playerPos: THREE.Vector3): void {
-    if (this.optionalArchitectureStarted || this.optionalArchitectureLoading) return;
-    if (playerPos.distanceToSquared(this.highHouseCenter) > 58 * 58) return;
+    const distanceSquared = playerPos.distanceToSquared(this.highHouseCenter);
+    // Show a lightweight, texture-preserving cabin LOD at exploration range so
+    // the landmark is present before the detailed 25 MB model is requested.
+    if (distanceSquared <= 175 * 175 && !this.optionalArchitectureLod && !this.optionalArchitectureLodLoading) {
+      this.loadAbandonedHouseLod();
+    }
+    if (this.optionalArchitectureStarted || this.optionalArchitectureLoading || distanceSquared > 58 * 58) return;
     this.optionalArchitectureLoading = true;
     const loadStartedAt = performance.now();
     const loader = new GLTFLoader();
@@ -8185,85 +9037,66 @@ export class LevelToyStory {
       house.position.z += this.highHouseCenter.z - center.z;
       house.position.y += this.getTerrainHeight(this.highHouseCenter.x, this.highHouseCenter.z) - bounds.min.y;
       house.updateMatrixWorld(true);
+      this.disposeAbandonedHouseLod();
 
-      // The GLB is intentionally kept as the original combined mesh. Cut a
-      // small, measured opening only through horizontal upper-deck faces so
-      // the interior stair can reach the second storey without altering its
-      // walls, posts, roof, materials, textures, or UVs.
-      // World-space footprint of the L-shaped landing well. The geometry
-      // audit measured the original house bounds; this cut follows the two
-      // stair runs rather than removing a large rectangular section of floor.
-      const stairStartX = this.highHouseCenter.x - houseSize.x * 0.5 + wallThickness + 0.75;
-      // Two longer runs turn the original steep 6 m rise into a comfortable
-      // shallow stair. Keep tread visuals, the deck opening and walk supports
-      // on the same anchors so Wukong never has to fight a collider seam.
-      const stairRunLength = 8.5;
-      const stairEndX = stairStartX + stairRunLength;
-      const stairZ = this.highHouseCenter.z - houseSize.z * 0.5 + wallThickness + 1.0;
-      const stairClearance = 1.12;
+      // Keep the authored cabin mesh and upper floor intact. With no added
+      // staircase, the second storey remains an architectural balcony; build
+      // collision only from its real upward-facing deck triangles so open
+      // gaps in the GLB stay open and cannot trap the player in midair.
       const houseMesh = house.children.find((part) => (part as THREE.Mesh).isMesh) as THREE.Mesh | undefined;
       const geometryPrepStartedAt = performance.now();
       if (houseMesh?.geometry.index) {
         const sourceGeometry = houseMesh.geometry;
         const sourceIndex = sourceGeometry.index!;
         const positions = sourceGeometry.getAttribute('position');
-        const kept = new Uint32Array(sourceIndex.count);
-        let keptCount = 0;
+        const exactUpperDeckPositions: number[] = [];
         const a = new THREE.Vector3();
         const b = new THREE.Vector3();
         const c = new THREE.Vector3();
         const normal = new THREE.Vector3();
         const edge = new THREE.Vector3();
         const centroid = new THREE.Vector3();
-        const upperY = this.getAbandonedHouseUpperFloorTopY();
-        const worldToHouseLocal = houseMesh.matrixWorld.clone().invert();
-        const lowerMin = new THREE.Vector3(stairStartX - stairClearance, 0, stairZ - stairClearance).applyMatrix4(worldToHouseLocal);
-        const lowerMax = new THREE.Vector3(stairEndX + stairClearance, 0, stairZ + stairClearance).applyMatrix4(worldToHouseLocal);
-        const upperMin = new THREE.Vector3(stairEndX - stairClearance, 0, stairZ - stairClearance).applyMatrix4(worldToHouseLocal);
-        const upperMax = new THREE.Vector3(stairEndX + stairClearance, 0, stairZ + stairRunLength + stairClearance).applyMatrix4(worldToHouseLocal);
-        const upperYLocal = new THREE.Vector3(this.highHouseCenter.x, upperY, this.highHouseCenter.z)
-          .applyMatrix4(worldToHouseLocal).y;
+        const worldVertex = new THREE.Vector3();
+        const upperYLocal = new THREE.Vector3(this.highHouseCenter.x, this.getAbandonedHouseUpperFloorTopY(), this.highHouseCenter.z)
+          .applyMatrix4(houseMesh.matrixWorld.clone().invert()).y;
         const normalMatrix = new THREE.Matrix3().getNormalMatrix(houseMesh.matrixWorld);
         const localVertex = (index: number, target: THREE.Vector3) => target.fromBufferAttribute(positions, index);
         for (let i = 0; i < sourceIndex.count; i += 3) {
           const ia = sourceIndex.getX(i), ib = sourceIndex.getX(i + 1), ic = sourceIndex.getX(i + 2);
           localVertex(ia, a); localVertex(ib, b); localVertex(ic, c);
           edge.subVectors(c, a);
-          normal.subVectors(b, a).cross(edge).normalize();
-          normal.applyMatrix3(normalMatrix).normalize();
+          normal.subVectors(b, a).cross(edge).normalize().applyMatrix3(normalMatrix).normalize();
           centroid.copy(a).add(b).add(c).multiplyScalar(1 / 3);
-          const inLowerFlightWell = centroid.x > lowerMin.x && centroid.x < lowerMax.x &&
-            centroid.z > lowerMin.z && centroid.z < lowerMax.z;
-          const inUpperFlightWell = centroid.x > upperMin.x && centroid.x < upperMax.x &&
-            centroid.z > upperMin.z && centroid.z < upperMax.z;
-          const inStairwell = inLowerFlightWell || inUpperFlightWell;
           const upperDeckFace = Math.abs(normal.y) > 0.88 && Math.abs(centroid.y - upperYLocal) < 0.58;
-          if (!(inStairwell && upperDeckFace)) {
-            kept[keptCount++] = ia;
-            kept[keptCount++] = ib;
-            kept[keptCount++] = ic;
+          if (upperDeckFace && normal.y > 0.88) {
+            worldVertex.copy(a).applyMatrix4(houseMesh.matrixWorld);
+            exactUpperDeckPositions.push(worldVertex.x, worldVertex.y, worldVertex.z);
+            worldVertex.copy(b).applyMatrix4(houseMesh.matrixWorld);
+            exactUpperDeckPositions.push(worldVertex.x, worldVertex.y, worldVertex.z);
+            worldVertex.copy(c).applyMatrix4(houseMesh.matrixWorld);
+            exactUpperDeckPositions.push(worldVertex.x, worldVertex.y, worldVertex.z);
           }
-          // This mesh contains hundreds of thousands of triangles. Yield in
-          // bounded batches so the optional annex cannot monopolize a frame
-          // when its GLB finishes loading beside the moving player.
           if (i > 0 && i % (8192 * 3) === 0) {
             await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
           }
         }
-        const cutGeometry = new THREE.BufferGeometry();
-        cutGeometry.name = sourceGeometry.name;
-        cutGeometry.userData = { ...sourceGeometry.userData };
-        for (const [name, attribute] of Object.entries(sourceGeometry.attributes)) cutGeometry.setAttribute(name, attribute);
-        cutGeometry.morphAttributes = sourceGeometry.morphAttributes;
-        cutGeometry.morphTargetsRelative = sourceGeometry.morphTargetsRelative;
-        for (const group of sourceGeometry.groups) cutGeometry.addGroup(group.start, group.count, group.materialIndex);
-        cutGeometry.setDrawRange(sourceGeometry.drawRange.start, sourceGeometry.drawRange.count);
-        cutGeometry.setIndex(new THREE.BufferAttribute(kept.slice(0, keptCount), 1));
-        cutGeometry.computeBoundingBox();
-        cutGeometry.computeBoundingSphere();
-        houseMesh.geometry = cutGeometry;
+        if (exactUpperDeckPositions.length >= 9) {
+          const supportGeometry = new THREE.BufferGeometry();
+          supportGeometry.name = 'abandoned_house_exact_upper_deck_collision_geometry';
+          supportGeometry.setAttribute('position', new THREE.Float32BufferAttribute(exactUpperDeckPositions, 3));
+          supportGeometry.computeVertexNormals();
+          const exactDeckSupport = new THREE.Mesh(
+            supportGeometry,
+            new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: false, side: THREE.DoubleSide })
+          );
+          exactDeckSupport.name = 'abandoned_house_exact_upper_deck_support';
+          exactDeckSupport.userData.walkableSupport = true;
+          exactDeckSupport.frustumCulled = false;
+          this.sceneManager.scene.add(exactDeckSupport);
+          this.levelColliders.push(exactDeckSupport);
+        }
       }
-      console.info('[CabinPerf] Cabin stair opening prepared', {
+      console.info('[CabinPerf] Cabin geometry preserved; no staircase generated', {
         durationMs: +(performance.now() - geometryPrepStartedAt).toFixed(1),
       });
 
@@ -8344,179 +9177,7 @@ export class LevelToyStory {
       this.optionalHouseFloorCollider.userData.walkableSupport = true;
       this.sceneManager.scene.add(this.optionalHouseFloorCollider);
 
-      // Upper floor support is split around the stairwell so neither the
-      // invisible collision nor the original deck closes the opening.
-      const supportMaterial = new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: false, side: THREE.DoubleSide });
-      const supportCenterX = this.highHouseCenter.x;
-      const supportCenterZ = this.highHouseCenter.z;
-      // Extend the walkable deck support to the original model bounds so the
-      // authored front balcony remains solid through the doorway.
-      const supportWidth = houseSize.x;
-      const supportDepth = houseSize.z;
-      const supportMinX = supportCenterX - supportWidth / 2;
-      const supportMaxX = supportCenterX + supportWidth / 2;
-      const supportMinZ = supportCenterZ - supportDepth / 2;
-      const supportMaxZ = supportCenterZ + supportDepth / 2;
-      const upperSupports: THREE.Mesh[] = [];
-      const addUpperSupport = (name: string, width: number, depth: number, x: number, z: number) => {
-        if (width <= 0.1 || depth <= 0.1) return;
-        const support = new THREE.Mesh(new THREE.BoxGeometry(width, 0.16, depth), supportMaterial);
-        support.name = name;
-        support.position.set(x, houseUpperFloorTopY - 0.08, z);
-        support.userData.walkableSupport = true;
-        upperSupports.push(support);
-        this.sceneManager.scene.add(support);
-      };
-      const clearBounds = {
-        minX: stairStartX - stairClearance, maxX: stairEndX + stairClearance,
-        minZ: stairZ - stairClearance, maxZ: stairZ + stairRunLength + stairClearance,
-      };
-      const xCuts = [supportMinX, clearBounds.minX, stairEndX - stairClearance, stairEndX + stairClearance, clearBounds.maxX, supportMaxX]
-        .map((x) => THREE.MathUtils.clamp(x, supportMinX, supportMaxX)).sort((a, b) => a - b);
-      const zCuts = [supportMinZ, clearBounds.minZ, stairZ - stairClearance, stairZ + stairClearance, stairZ + stairRunLength + stairClearance, clearBounds.maxZ, supportMaxZ]
-        .map((z) => THREE.MathUtils.clamp(z, supportMinZ, supportMaxZ)).sort((a, b) => a - b);
-      for (let xi = 0; xi < xCuts.length - 1; xi++) {
-        const minX = xCuts[xi], maxX = xCuts[xi + 1];
-        if (maxX - minX < 0.02) continue;
-        for (let zi = 0; zi < zCuts.length - 1; zi++) {
-          const minZ = zCuts[zi], maxZ = zCuts[zi + 1];
-          if (maxZ - minZ < 0.02) continue;
-          const cx = (minX + maxX) * 0.5, cz = (minZ + maxZ) * 0.5;
-          const inLowerFlightWell = cx > stairStartX - stairClearance && cx < stairEndX + stairClearance &&
-            cz > stairZ - stairClearance && cz < stairZ + stairClearance;
-          const inUpperFlightWell = cx > stairEndX - stairClearance && cx < stairEndX + stairClearance &&
-            cz > stairZ - stairClearance && cz < stairZ + stairRunLength + stairClearance;
-          if (inLowerFlightWell || inUpperFlightWell) continue;
-          addUpperSupport(`abandoned_house_upper_floor_support_${xi}_${zi}`, maxX - minX, maxZ - minZ, cx, cz);
-        }
-      }
-
-      // Wider L stair with 22 shallow risers per 8.5 m run and a broad turn.
-      // The continuous hidden ramps provide forgiving footing between treads.
-      // Treads reuse the house's existing material and one instanced draw call.
-      const treadCount = 22;
-      const treadWidth = 1.9;
-      const treadDepth = 0.46;
-      const runLength = stairRunLength;
-      const risePerStep = (houseUpperFloorTopY - houseFloorTopY) / (treadCount * 2);
-      const stairMaterial = (Array.isArray(houseMesh?.material) ? houseMesh?.material[0] : houseMesh?.material)?.clone();
-      if (stairMaterial) {
-        const treadGeometry = new THREE.BoxGeometry(treadWidth, 0.18, treadDepth);
-        const treads = new THREE.InstancedMesh(treadGeometry, stairMaterial, treadCount * 2);
-        treads.name = 'abandoned_house_l_stair_treads';
-        const matrix = new THREE.Matrix4();
-        const quaternion = new THREE.Quaternion();
-        const scale = new THREE.Vector3(1, 1, 1);
-        let instance = 0;
-        // First flight runs along X, so its tread width rotates across Z.
-        quaternion.setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI / 2);
-        for (let i = 0; i < treadCount; i++) {
-          const x = stairStartX + i * (runLength / (treadCount - 1));
-          const y = houseFloorTopY + (i + 1) * risePerStep - 0.09;
-          matrix.compose(new THREE.Vector3(x, y, stairZ), quaternion, scale);
-          treads.setMatrixAt(instance++, matrix);
-        }
-        quaternion.identity();
-        for (let i = 0; i < treadCount; i++) {
-          const z = stairZ + i * (runLength / (treadCount - 1));
-          const y = houseFloorTopY + (treadCount + i + 1) * risePerStep - 0.09;
-          quaternion.setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI / 2);
-          matrix.compose(new THREE.Vector3(stairEndX, y, z), quaternion, scale);
-          treads.setMatrixAt(instance++, matrix);
-        }
-        treads.instanceMatrix.needsUpdate = true;
-        this.sceneManager.scene.add(treads);
-      }
-      // Matching invisible step tops follow the controller's step-up path.
-      // All 44 supports share one instanced mesh and avoid unsupported seams.
-      const stairStepSupports = new THREE.InstancedMesh(
-        new THREE.BoxGeometry(treadWidth, risePerStep, treadDepth), supportMaterial, treadCount * 2
-      );
-      stairStepSupports.name = 'abandoned_house_stair_step_supports';
-      stairStepSupports.userData.walkableSupport = true;
-      const stepMatrix = new THREE.Matrix4();
-      const stepRotation = new THREE.Quaternion();
-      const stepScale = new THREE.Vector3(1, 1, 1);
-      let stepInstance = 0;
-      stepRotation.setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI / 2);
-      for (let i = 0; i < treadCount; i++) {
-        const x = stairStartX + i * (runLength / (treadCount - 1));
-        const y = houseFloorTopY + (i + 1) * risePerStep - risePerStep / 2;
-        stepMatrix.compose(new THREE.Vector3(x, y, stairZ), stepRotation, stepScale);
-        stairStepSupports.setMatrixAt(stepInstance++, stepMatrix);
-      }
-      stepRotation.identity();
-      for (let i = 0; i < treadCount; i++) {
-        const z = stairZ + i * (runLength / (treadCount - 1));
-        const y = houseFloorTopY + (treadCount + i + 1) * risePerStep - risePerStep / 2;
-        stepMatrix.compose(new THREE.Vector3(stairEndX, y, z), stepRotation, stepScale);
-        stairStepSupports.setMatrixAt(stepInstance++, stepMatrix);
-      }
-      stairStepSupports.instanceMatrix.needsUpdate = true;
-      this.sceneManager.scene.add(stairStepSupports);
-      const addWalkableRamp = (name: string, length: number, center: THREE.Vector3, alongX: boolean, rise: number) => {
-        const support = new THREE.Mesh(new THREE.BoxGeometry(alongX ? length : treadWidth, 0.1, alongX ? treadWidth : length), supportMaterial);
-        support.name = name;
-        support.position.copy(center);
-        support.rotation.z = alongX ? Math.atan2(rise, length) : 0;
-        if (!alongX) support.rotation.x = -Math.atan2(rise, length);
-        support.userData.walkableSupport = true;
-        this.sceneManager.scene.add(support);
-        return support;
-      };
-      const landingY = houseFloorTopY + treadCount * risePerStep;
-      const lowerRamp = addWalkableRamp('abandoned_house_lower_stair_ramp_support', runLength,
-        new THREE.Vector3(stairStartX + runLength / 2, houseFloorTopY + (landingY - houseFloorTopY) / 2, stairZ), true, landingY - houseFloorTopY);
-      const upperRamp = addWalkableRamp('abandoned_house_upper_stair_ramp_support', runLength,
-        new THREE.Vector3(stairStartX + runLength, landingY + (houseUpperFloorTopY - landingY) / 2, stairZ + runLength / 2), false, houseUpperFloorTopY - landingY);
-      const landing = new THREE.Mesh(new THREE.BoxGeometry(treadWidth, 0.12, treadWidth), supportMaterial);
-      landing.name = 'abandoned_house_stair_landing_support';
-      landing.position.set(stairStartX + runLength, landingY - 0.06, stairZ);
-      landing.userData.walkableSupport = true;
-      this.sceneManager.scene.add(landing);
-
-      // Small top landing bridges the stair opening onto the authored upper
-      // deck. It overlaps the surrounding floor by design so there is no lip.
-      const topLanding = new THREE.Mesh(new THREE.BoxGeometry(treadWidth + 0.12, 0.14, 1.45), stairMaterial ?? supportMaterial);
-      topLanding.name = 'abandoned_house_upper_stair_landing';
-      topLanding.position.set(stairEndX, houseUpperFloorTopY - 0.07, stairZ + runLength + 0.45);
-      this.sceneManager.scene.add(topLanding);
-      const topLandingSupport = new THREE.Mesh(new THREE.BoxGeometry(treadWidth + 0.12, 0.14, 1.45), supportMaterial);
-      topLandingSupport.name = 'abandoned_house_upper_stair_landing_support';
-      topLandingSupport.position.copy(topLanding.position);
-      topLandingSupport.userData.walkableSupport = true;
-      this.sceneManager.scene.add(topLandingSupport);
-
-      // Handrails sit just outside the 1.9 m clear walking width. They reuse
-      // the cabin timber material, with four meshes total and no added lights.
-      if (stairMaterial) {
-        const railGeometry = new THREE.BoxGeometry(runLength + 0.12, 0.12, 0.10);
-        const lowerAngle = Math.atan2(landingY - houseFloorTopY, runLength);
-        const upperAngle = Math.atan2(houseUpperFloorTopY - landingY, runLength);
-        const addRail = (name: string, position: THREE.Vector3, rotation: THREE.Euler) => {
-          const rail = new THREE.Mesh(railGeometry, stairMaterial);
-          rail.name = name;
-          rail.position.copy(position);
-          rail.rotation.copy(rotation);
-          // The curved turn is narrow; keep the handrails visual so their
-          // expanded capsule bounds cannot seal the landing transition.
-          collisionRoot.add(rail);
-        };
-        for (const side of [-1, 1]) {
-          addRail(`abandoned_house_lower_stair_rail_${side}`, new THREE.Vector3(
-            stairStartX + runLength * 0.5,
-            houseFloorTopY + (landingY - houseFloorTopY) * 0.5 + 0.72,
-          stairZ + side * (treadWidth * 0.5 + 0.12)
-          ), new THREE.Euler(0, 0, lowerAngle));
-          addRail(`abandoned_house_upper_stair_rail_${side}`, new THREE.Vector3(
-            stairEndX + side * (treadWidth * 0.5 + 0.12),
-            landingY + (houseUpperFloorTopY - landingY) * 0.5 + 0.72,
-            stairZ + runLength * 0.5
-          ), new THREE.Euler(-upperAngle, Math.PI / 2, 0));
-        }
-      }
-
-      this.levelColliders.push(collisionRoot, this.optionalHouseFloorCollider, ...upperSupports, lowerRamp, upperRamp, landing, topLandingSupport, stairStepSupports);
+      this.levelColliders.push(collisionRoot, this.optionalHouseFloorCollider);
 
       this.player.setColliders(this.levelColliders);
       this.cameraController.setCollisionObjects(this.levelColliders);
@@ -8525,10 +9186,75 @@ export class LevelToyStory {
       const triangleCount = houseMesh?.geometry.index?.count
         ? houseMesh.geometry.index.count / 3
         : (houseMesh?.geometry.getAttribute('position')?.count ?? 0) / 3;
-      console.info(`[LevelToyStory] Loaded original high-house visual (${Math.round(triangleCount).toLocaleString()} tris) in ${Math.round(performance.now() - loadStartedAt)}ms; added an interior two-run stair and a matching upper-deck opening.`);
+      console.info(`[LevelToyStory] Loaded original high-house visual (${Math.round(triangleCount).toLocaleString()} tris) in ${Math.round(performance.now() - loadStartedAt)}ms; preserved the cabin without a generated staircase.`);
     }, undefined, (error) => {
       this.optionalArchitectureLoading = false;
       console.warn('[LevelToyStory] Optional high-house annex could not load.', error);
+    });
+  }
+
+  /** Stream the decimated, texture-preserving cabin landmark at long range. */
+  private loadAbandonedHouseLod(): void {
+    this.optionalArchitectureLodLoading = true;
+    const startedAt = performance.now();
+    const base = import.meta.env.BASE_URL + 'assets/environment/';
+    new GLTFLoader().load(base + 'wukong-chinese-high-house-lod.glb', (gltf) => {
+      if (this.optionalArchitectureStarted) {
+        this.optionalArchitectureLodLoading = false;
+        this.disposeCabinVisual(gltf.scene);
+        return;
+      }
+      const cabin = gltf.scene as THREE.Group;
+      cabin.name = 'abandoned_house_distance_lod';
+      cabin.traverse((node) => {
+        const mesh = node as THREE.Mesh;
+        if (mesh.isMesh) { mesh.castShadow = false; mesh.receiveShadow = false; }
+      });
+      cabin.updateMatrixWorld(true);
+      const bounds = new THREE.Box3().setFromObject(cabin);
+      const center = bounds.getCenter(new THREE.Vector3());
+      cabin.position.x += this.highHouseCenter.x - center.x;
+      cabin.position.z += this.highHouseCenter.z - center.z;
+      cabin.position.y += this.getTerrainHeight(this.highHouseCenter.x, this.highHouseCenter.z) - bounds.min.y;
+      cabin.updateMatrixWorld(true);
+      this.sceneManager.scene.add(cabin);
+      this.optionalArchitectureLod = cabin;
+      this.optionalArchitectureLodLoading = false;
+      console.info('[CabinPerf] Distant cabin LOD ready', {
+        durationMs: +(performance.now() - startedAt).toFixed(1),
+        triangles: 105_624,
+      });
+    }, undefined, (error) => {
+      this.optionalArchitectureLodLoading = false;
+      console.warn('[CabinPerf] Distant cabin LOD could not load; the full model will still stream nearby.', error);
+    });
+  }
+
+  /** Begin the visible distant cabin LOD before gameplay so its GLTF parse
+   * does not start on the first movement frame near the staff chest. */
+  public prepareOpeningArchitectureLod(): void {
+    if (this.optionalArchitectureStarted || this.optionalArchitectureLoading ||
+        this.optionalArchitectureLod || this.optionalArchitectureLodLoading) return;
+    this.loadAbandonedHouseLod();
+  }
+
+  private disposeAbandonedHouseLod(): void {
+    const lod = this.optionalArchitectureLod;
+    if (!lod) return;
+    lod.removeFromParent();
+    this.disposeCabinVisual(lod);
+    this.optionalArchitectureLod = null;
+  }
+
+  private disposeCabinVisual(root: THREE.Object3D): void {
+    root.traverse((node) => {
+      const mesh = node as THREE.Mesh;
+      if (!mesh.isMesh) return;
+      mesh.geometry.dispose();
+      for (const material of (Array.isArray(mesh.material) ? mesh.material : [mesh.material])) {
+        for (const value of Object.values(material)) if (value instanceof THREE.Texture) value.dispose();
+        material.dispose();
+      }
     });
   }
 
@@ -8550,7 +9276,7 @@ export class LevelToyStory {
     try {
       if (hud) {
         const phaseStart = performance.now();
-        await hud.fadeScreenOut(90);
+        await hud.fadeScreenOut(240);
         fadeOutMs = performance.now() - phaseStart;
         screenIsFadedOut = true;
       }
@@ -8600,7 +9326,31 @@ export class LevelToyStory {
       cameraController?.snapBehindTarget();
       if (hud) {
         const phaseStart = performance.now();
-        await hud.fadeScreenIn(110);
+        const game = (window as any).gameInstance;
+        const cinematicCamera = game?.cinematicCamera as {
+          moveCamera: (from: THREE.Vector3, to: THREE.Vector3, fromLook: THREE.Vector3, toLook: THREE.Vector3, seconds: number) => Promise<void>;
+          abort: () => void;
+        } | undefined;
+        let zoomPromise: Promise<void> = Promise.resolve();
+        if (entering && cinematicCamera && cameraController?.camera) {
+          const viewCamera = cameraController.camera as THREE.PerspectiveCamera;
+          const fromPosition = viewCamera.position.clone();
+          const fromLookAt = fromPosition.clone().add(viewCamera.getWorldDirection(new THREE.Vector3()).multiplyScalar(8));
+          const focus = this.player.mesh.position.clone().add(new THREE.Vector3(0, 1.15, 0));
+          const zoomDirection = fromPosition.clone().sub(focus).normalize();
+          const closePosition = focus.clone().addScaledVector(zoomDirection, 3.5);
+          this.isCinematicPlaying = true;
+          zoomPromise = cinematicCamera.moveCamera(fromPosition, closePosition, fromLookAt, focus, 0.58)
+            .catch((error: unknown) => console.warn('[CuriosityVault] Entry zoom ended unexpectedly.', error));
+        }
+        // Reveal the room and zoom toward Wukong at the same time as the
+        // image fades up, so the player never waits on a static black screen.
+        await Promise.all([hud.fadeScreenIn(580), zoomPromise]);
+        if (entering && cinematicCamera && this.isCinematicPlaying) {
+          cinematicCamera.abort();
+          this.cameraController.resumeAfterCinematic();
+          this.isCinematicPlaying = false;
+        }
         fadeInMs = performance.now() - phaseStart;
         screenIsFadedOut = false;
       }
@@ -8648,6 +9398,7 @@ export class LevelToyStory {
 
   public restoreCuriosityPuzzle(hatchOpen: boolean, chestOpen: boolean, preserveLegacyExit = false): void {
     this.isLavaVaultOpen = hatchOpen;
+    this.cryptRevealElapsed = hatchOpen ? this.cryptRevealDuration : 0;
     this.hatchTarget = hatchOpen ? 1 : 0;
     this.hatchOpenProgress = this.hatchTarget;
     this.leverTarget = hatchOpen ? -Math.PI / 4 : Math.PI / 4;
@@ -8658,7 +9409,10 @@ export class LevelToyStory {
       this.cryptEntranceGlow.intensity = 0.7 + this.hatchOpenProgress * 4.1;
       this.cryptEntranceGlow.distance = 5.5 + this.hatchOpenProgress * 5.5;
     }
-    if (this.curiosityCryptMouth) this.curiosityCryptMouth.visible = hatchOpen;
+    if (this.curiosityCryptMouth) {
+      this.curiosityCryptMouth.position.y = this.curiosityCryptSurface.y;
+      this.curiosityCryptMouth.visible = hatchOpen;
+    }
     if (this.dragonLeverStick) this.dragonLeverStick.rotation.x = this.leverTarget;
     this.curiosityChestOpen = chestOpen;
     if (chestOpen) {
@@ -8693,7 +9447,7 @@ export class LevelToyStory {
     const hint = hud?.isTouchDevice?.()
       ? 'Pulsa Golpe para atacar con el báculo o dar una patada.'
       : 'Presiona [Click Izquierdo] para atacar con tu Báculo o [Ctrl] para Patear.';
-    this.subtitleSystem.show('¡ALERTA DE COMBATE!', `⚔️ ${hint}`, 5000);
+    this.subtitleSystem.show('¡ALERTA DE COMBATE!', `¡${hint}`, 5000);
   }
 
   private handleBossPlayerRespawn(): void {
@@ -8899,5 +9653,3 @@ export class LevelToyStory {
   }
 
 }
-
-

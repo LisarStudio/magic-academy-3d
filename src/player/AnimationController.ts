@@ -6,6 +6,7 @@ export type AnimationState =
   | 'Run'
   | 'Sprint'
   | 'Jump'
+  | 'Wukong_NoWood_DoubleJump'
   | 'Fall'
   | 'Land'
   | 'CastSpell'
@@ -197,7 +198,18 @@ export class AnimationController {
 
   private registerClip(clip: THREE.AnimationClip): void {
     if (!this.mixer || this.allActions.has(clip.name)) return;
-    const action = this.mixer.clipAction(clip);
+    // The imported clips use pelvis rotations that tilt the complete retargeted
+    // rig, often upside down. Preserve each clip's arm/leg choreography while
+    // letting the character root and camera own whole-body orientation.
+    const stableClip = clip.clone();
+    stableClip.tracks = stableClip.tracks.filter((track) => {
+      if (!track.name.endsWith('.quaternion')) return true;
+      const bracketedBone = track.name.match(/\.bones\[(.*?)\]\.quaternion$/);
+      const boneName = bracketedBone?.[1] ?? track.name.slice(0, -'.quaternion'.length);
+      const normalizedName = boneName.toLowerCase().replace(/[^a-z]/g, '');
+      return normalizedName !== 'hips' && normalizedName !== 'mixamorighips';
+    });
+    const action = this.mixer.clipAction(stableClip);
     if (['TakeItem', 'CastSpell', 'Wukong_NoWood_Kick', 'Idle_Kick', 'Wukong_NoWood_DoubleJump', 'Wukong_NoWood_HardLanding', 'Atack_Jump', 'Dodge_Back', 'Swing_To_Land', 'Swing_To_Land2', 'Climbing', 'Climbing_To_Top', 'Continue', 'Death_From_Right', 'Death', 'Reaction', 'Step_Backward'].includes(clip.name) || clip.name.includes('Jump') || clip.name.startsWith('Idle_')) {
       action.setLoop(THREE.LoopOnce, 1);
       action.clampWhenFinished = true;
@@ -207,12 +219,26 @@ export class AnimationController {
 
   /** Register optional FBX clips when their background loading finishes. */
   public addClips(clips: THREE.AnimationClip[]): void {
+    // Gameplay can begin with the rig-safe procedural pose while compact
+    // animation data arrives. Upgrade to the authored mixer as soon as the
+    // first clips are available instead of leaving the hero in fallback mode.
+    if (this.isProcedural && clips.length > 0 && this.characterRoot) {
+      const root = this.characterRoot;
+      this.isProcedural = false;
+      this.characterGroup = null;
+      this.initAnimations(root, clips);
+      return;
+    }
     for (const clip of clips) this.registerClip(clip);
   }
 
   public hasClip(name: string): boolean { return this.allActions.has(name); }
   public getClipDuration(name: string): number { return this.allActions.get(name)?.getClip().duration ?? 1.2; }
   public isOneShotPlaying(): boolean { return this.isPlayingOneShot; }
+  /** True only while the staff swing owns the one-shot animation slot. */
+  public isStaffSwingPlaying(): boolean {
+    return this.isPlayingOneShot && this.currentState === 'CastSpell';
+  }
 
   /** Restart a clean idle state after a spawn, restore, or gameplay transition. */
   public forceIdle(): void {
@@ -241,10 +267,22 @@ export class AnimationController {
    * (pickup, attacks, death and cinematics) keep their existing gameplay locks. */
   public interruptHitReaction(nextState: AnimationState): boolean {
     if (this.oneShotAction?.getClip().name !== 'Reaction') return false;
-    // Movement and attack input used to cancel this one-shot on the next
-    // frame, making confirmed hits look as if they had no reaction.
-    void nextState;
-    return false;
+    const reaction = this.oneShotAction;
+    if (this.oneShotFinishedListener && this.mixer) {
+      this.mixer.removeEventListener('finished', this.oneShotFinishedListener as any);
+    }
+    this.oneShotFinishedListener = null;
+    this.oneShotAction = null;
+    this.oneShotOnMarker = null;
+    this.oneShotMarkerTime = -1;
+    this.oneShotMarkerFired = false;
+    this.isPlayingOneShot = false;
+    if (this.pendingReaction?.name === 'Reaction') this.pendingReaction = null;
+    // Blend out the flinch and let locomotion/jump take over on the same
+    // command frame. Other one-shots (attacks, pickups, death) stay protected.
+    reaction.fadeOut(0.08);
+    this.playState(nextState, 0.08);
+    return true;
   }
 
   public playImpactReaction(onComplete: () => void = () => {}): boolean {
@@ -331,6 +369,17 @@ export class AnimationController {
     // Atack_Jump FBX is a longer acrobatic move and leaves an unresponsive hang
     // in mid-air, so it is not the combat animation for this input.
     this.playWukongKick(onImpact, onComplete);
+  }
+
+  /** Play the dedicated double-jump pose while leaving the body upright. With
+   * the staff equipped, use the regular jump pose to avoid weapon clipping.
+   * Falling and landing can still take over naturally. */
+  public playDoubleJump(): void {
+    if (!this.allActions.has('Wukong_NoWood_DoubleJump')) {
+      this.playState('Jump', 0.08);
+      return;
+    }
+    this.playState('Wukong_NoWood_DoubleJump', 0.08);
   }
 
   public playBackwardDodge(onComplete: () => void): void {

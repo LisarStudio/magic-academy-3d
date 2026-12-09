@@ -18,21 +18,6 @@ export class AssetManager {
   public onProgress?: (loaded: number, total: number, url: string) => void;
   private playerTranslationScale = 0.01;
 
-  /** Let the loading screen paint between CPU-heavy FBX parse/retarget passes. */
-  private yieldToNextFrame(): Promise<void> {
-    return new Promise((resolve) => {
-      let settled = false;
-      const finish = () => {
-        if (settled) return;
-        settled = true;
-        window.clearTimeout(fallback);
-        resolve();
-      };
-      const fallback = window.setTimeout(finish, 80);
-      window.requestAnimationFrame(finish);
-    });
-  }
-
   private async withAssetTimeout<T>(load: Promise<T>, url: string): Promise<T> {
     let timeoutId = 0;
     const timeoutMs = isLowPowerDevice() ? 25_000 : 45_000;
@@ -201,6 +186,107 @@ export class AssetManager {
       console.warn(`[AssetManager] ❌ Failed to load clip from ${url}`, err);
     }
     return null;
+  }
+
+  /** Read compact quaternion tracks baked for the Wukong rig, avoiding FBX
+   * scene construction on the main thread. Keep every mapped bone, including
+   * Hips: its authored rotation is part of the full body pose for kicks,
+   * jumps, pickups, and landings. */
+  private async loadStartupClipData(path: string, clipName: string, targetRoot: THREE.Object3D): Promise<THREE.AnimationClip | null> {
+    try {
+      const response = await fetch(`${import.meta.env.BASE_URL}${path}?v=${__APP_VERSION__}-anim-json`);
+      if (!response.ok) throw new Error(`HTTP ${response.status} for ${path}`);
+      const clip = THREE.AnimationClip.parse(await response.json());
+      const targetBones = new Map<string, string>();
+      targetRoot.traverse((child) => {
+        if ((child as THREE.Bone).isBone) targetBones.set(child.name.toLowerCase().replace(/[^a-z]/g, ''), child.name);
+      });
+      clip.name = clipName;
+      clip.tracks = clip.tracks.filter((track) => {
+        if (!track.name.endsWith('.quaternion')) return false;
+        const split = track.name.lastIndexOf('.');
+        const sourceName = track.name.slice(0, split).toLowerCase().replace(/[^a-z]/g, '');
+        const targetName = targetBones.get(sourceName);
+        if (!targetName) return false;
+        track.name = `${targetName}.quaternion`;
+        return true;
+      });
+      if (!clip.tracks.length) throw new Error(`No compatible quaternion tracks in ${path}`);
+      console.info(`[AssetManager] Prepared compact ${clipName} clip`, { tracks: clip.tracks.length, durationMs: clip.duration });
+      return clip;
+    } catch (error) {
+      console.warn(`[AssetManager] Compact startup clip ${clipName} unavailable; its procedural fallback remains active.`, error);
+      return null;
+    }
+  }
+
+  public async loadStartupPlayerClips(targetRoot: THREE.Object3D): Promise<THREE.AnimationClip[]> {
+    const entries = await Promise.all([
+      // The compact idle-unarmed file was extracted from Idle.fbx (the armed
+      // stance) and its FBX quaternions were applied without retargeting. That
+      // changes the GLB's bind-space pose and can leave Wukong pitched forward
+      // at spawn. Use the authored unarmed idle and the same skeleton-aware
+      // retargeting path that kept the previous build upright.
+      this.loadAndRetargetClip(
+        `${import.meta.env.BASE_URL}assets/characters/wukong/iddle_2.fbx?v=spawn-idle-retarget-v1`,
+        'Idle_Unarmed',
+        targetRoot,
+        this.playerTranslationScale
+      ).then(async (clip) => clip ?? this.loadAndRetargetClip(
+        `${import.meta.env.BASE_URL}assets/characters/wukong/iddle.fbx?v=spawn-idle-retarget-fallback-v1`,
+        'Idle_Unarmed',
+        targetRoot,
+        this.playerTranslationScale
+      )),
+      this.loadStartupClipData('assets/characters/wukong/run-unarmed.json', 'Run_Unarmed', targetRoot),
+      this.loadStartupClipData('assets/characters/wukong/jump-unarmed.json', 'Jump_Unarmed', targetRoot),
+      // Combat input is available from the first playable frame. These compact
+      // track-only clips avoid the multi-megabyte FBX parse while ensuring the
+      // kick and staff attack never depend on the optional paused-game loader.
+      this.loadStartupClipData('assets/characters/wukong/kick.json', 'Wukong_NoWood_Kick', targetRoot),
+      this.loadStartupClipData('assets/characters/wukong/staff-attack.json', 'atack_wood', targetRoot),
+      // Prepare the remaining playable one-shots while the opening story is
+      // on screen. Their compact JSON tracks are small; waiting for a later
+      // pause left traversal, recovery, and damage reactions without clips.
+      this.loadStartupClipData('assets/characters/wukong/reaction.json', 'Reaction', targetRoot),
+      this.loadStartupClipData('assets/characters/wukong/double-jump.json', 'Wukong_NoWood_DoubleJump', targetRoot),
+      this.loadStartupClipData('assets/characters/wukong/fall.json', 'Fall_Unarmed', targetRoot),
+      this.loadStartupClipData('assets/characters/wukong/idle-armed.json', 'Idle_Armed', targetRoot),
+      this.loadStartupClipData('assets/characters/wukong/continue.json', 'Continue', targetRoot),
+      this.loadStartupClipData('assets/characters/wukong/hard-landing.json', 'Wukong_NoWood_HardLanding', targetRoot),
+      this.loadStartupClipData('assets/characters/wukong/dodge-back.json', 'Dodge_Back', targetRoot),
+      this.loadStartupClipData('assets/characters/wukong/swing-to-land.json', 'Swing_To_Land', targetRoot),
+      this.loadStartupClipData('assets/characters/wukong/swing-to-land2.json', 'Swing_To_Land2', targetRoot),
+      this.loadStartupClipData('assets/characters/wukong/take-item.json', 'TakeItem', targetRoot),
+    ]);
+    const idle = entries[0];
+    const run = entries[1];
+    const jump = entries[2];
+    const clips = entries.filter((clip): clip is THREE.AnimationClip => !!clip);
+    if (run) {
+      const armedRun = run.clone();
+      armedRun.name = 'Run_Armed';
+      clips.push(armedRun);
+    }
+    if (jump) {
+      const armedJump = jump.clone();
+      armedJump.name = 'Jump_Armed';
+      clips.push(armedJump);
+    }
+    const fall = clips.find((clip) => clip.name === 'Fall_Unarmed');
+    if (fall) {
+      const armedFall = fall.clone();
+      armedFall.name = 'Fall_Armed';
+      clips.push(armedFall);
+    }
+    const staffAttack = clips.find((clip) => clip.name === 'atack_wood');
+    if (staffAttack) {
+      const castAlias = staffAttack.clone();
+      castAlias.name = 'CastSpell';
+      clips.push(castAlias);
+    }
+    if (!idle) console.warn('[AssetManager] Authored idle clip missing; keeping the rig-safe fallback pose.');
+    return clips;
   }
 
   private async loadAndRetargetGltfClip(
@@ -464,52 +550,11 @@ export class AssetManager {
 
       // ── 3. Player staff prop is managed authoritatively by PlayerController via StaffFactory ──
 
-      // Load only the animations needed for the first controllable frames.
-      // FBXLoader parsing and retargeting are CPU-bound; doing eight at once
-      // blocked rendering just as the level became playable, especially on
-      // phones. Yield between each essential clip and load optional moves later.
-      const idleUnarmed = await this.loadAndRetargetClip(
-        import.meta.env.BASE_URL + 'assets/characters/wukong/iddle_2.fbx?v=20261025-idle2',
-        'Idle_Unarmed', playerModel, translationScaleFactor
-      ) || await (async () => {
-        await this.yieldToNextFrame();
-        return this.loadAndRetargetClip(
-          import.meta.env.BASE_URL + 'assets/characters/wukong/iddle.fbx?v=startup-idle-fallback',
-          'Idle_Unarmed', playerModel!, translationScaleFactor
-        );
-      })();
-      await this.yieldToNextFrame();
-      const runUnarmed = await this.loadAndRetargetClip(
-        import.meta.env.BASE_URL + 'assets/characters/wukong/Running.fbx?v=run-cycle-v2',
-        'Run_Unarmed', playerModel, translationScaleFactor
-      ) || await (async () => {
-        await this.yieldToNextFrame();
-        return this.loadAndRetargetClip(
-          import.meta.env.BASE_URL + 'assets/characters/Running_nowood.fbx?v=run-cycle-fallback-v2',
-          'Run_Unarmed', playerModel!, translationScaleFactor
-        );
-      })();
-      await this.yieldToNextFrame();
-      const jumpUnarmed = await this.loadAndRetargetClip(
-        import.meta.env.BASE_URL + 'assets/characters/wukong/Jumping.fbx?v=jump-cycle-v2',
-        'Jump_Unarmed', playerModel, translationScaleFactor
-      );
+      // Load compact animation-only payloads. Parsing the original ~3.8 MB
+      // FBX files also built three complete skinned meshes that were discarded
+      // immediately; compact tracks remove that multi-second CPU stall.
+      const clips = await this.loadStartupPlayerClips(playerModel);
       const staffModel = await staffModelPromise;
-
-      // Armed and unarmed movement use the same source FBX clips. Clone the
-      // already retargeted actions instead of downloading and retargeting the
-      // same 3.5 MB FBX twice during startup.
-      const runArmed = runUnarmed?.clone() ?? null;
-      if (runArmed) runArmed.name = 'Run_Armed';
-      const jumpArmed = jumpUnarmed?.clone() ?? null;
-      if (jumpArmed) jumpArmed.name = 'Jump_Armed';
-
-      const clips: THREE.AnimationClip[] = [];
-      if (idleUnarmed) clips.push(idleUnarmed);
-      if (runUnarmed) clips.push(runUnarmed);
-      if (jumpUnarmed) clips.push(jumpUnarmed);
-      if (runArmed) clips.push(runArmed);
-      if (jumpArmed) clips.push(jumpArmed);
       console.log(`[AssetManager] 🎬 Total clips loaded: ${clips.length} → [${clips.map((c) => c.name).join(', ')}]`);
 
       return { model: playerModel, clips, staffModel };
@@ -521,29 +566,18 @@ export class AssetManager {
 
   /** Load the damage reaction first so combat does not start without hit feedback. */
   public async loadDeferredStartupClips(targetRoot: THREE.Object3D): Promise<THREE.AnimationClip[]> {
-    const specs: Array<[string, string, string, boolean?]> = [
-      ['assets/characters/wukong/Reaction.fbx', 'Reaction', '20261029-reaction'],
-      ['assets/characters/wukong/wukong_kick.fbx', 'Wukong_NoWood_Kick', '20261026-supplemental'],
-      ['assets/characters/wukong_no_wood_double_jumpFront Flip.fbx', 'Wukong_NoWood_DoubleJump', 'double-jump-v8'],
-      ['assets/characters/wukong/wukong_falling_air.fbx', 'Fall_Unarmed', 'fall-cycle-v2'],
-      ['assets/characters/Idle.fbx', 'Idle_Armed', 'armed-idle-v2'],
-      ['assets/characters/wukong/wukong_atack_baculo.fbx', 'atack_wood', 'staff-attack-v2', true],
+    const specs: Array<[string, string, string, string, boolean?]> = [
     ];
-    const clips: THREE.AnimationClip[] = [];
-    for (const [path, name, version, hasGltfFallback] of specs) {
-      await new Promise<void>((resolve) => {
-        const idleWindow = window as Window & {
-          requestIdleCallback?: (callback: () => void, options?: { timeout: number }) => number;
-        };
-        if (idleWindow.requestIdleCallback) idleWindow.requestIdleCallback(() => resolve(), { timeout: 1400 });
-        else window.setTimeout(resolve, 450);
-      });
+    // The old path parsed six 3.7 MB FBX scenes on the live game thread. The
+    // compact JSON keeps the authored quaternion curves while avoiding the
+    // unused mesh, skin, and material construction. Load the small payloads in
+    // parallel; the large legacy parser is only a recovery path if a compact
+    // file is missing from a nonstandard development checkout.
+    const entries = await Promise.all(specs.map(async ([compactPath, name, fbxPath, version, hasGltfFallback]) => {
       try {
-        let clip = await this.loadAndRetargetClip(
-          `${import.meta.env.BASE_URL}${path}?v=${version}`,
-          name,
-          targetRoot,
-          this.playerTranslationScale
+        let clip = await this.loadStartupClipData(compactPath, name, targetRoot);
+        if (!clip) clip = await this.loadAndRetargetClip(
+          `${import.meta.env.BASE_URL}${fbxPath}?v=${version}`, name, targetRoot, this.playerTranslationScale,
         );
         if (!clip && hasGltfFallback) {
           clip = (await this.loadAndRetargetGltfClip(
@@ -552,38 +586,26 @@ export class AssetManager {
             targetRoot
           ))?.clip ?? null;
         }
-        if (clip?.tracks.length) clips.push(clip);
-        if (name === 'atack_wood' && clip?.tracks.length) {
-          const castAlias = clip.clone();
-          castAlias.name = 'CastSpell';
-          clips.push(castAlias);
-        }
-        if (name === 'Fall_Unarmed' && clip?.tracks.length) {
-          const armedFall = clip.clone();
-          armedFall.name = 'Fall_Armed';
-          clips.push(armedFall);
-        }
+        return clip;
       } catch (error) {
         console.warn(`[AssetManager] Deferred animation ${name} could not be prepared.`, error);
       }
+      return null;
+    }));
+    const clips = entries.filter((clip): clip is THREE.AnimationClip => !!clip?.tracks.length);
+    const staffAttack = clips.find((clip) => clip.name === 'atack_wood');
+    if (staffAttack) {
+      const castAlias = staffAttack.clone();
+      castAlias.name = 'CastSpell';
+      clips.push(castAlias);
+    }
+    const fall = clips.find((clip) => clip.name === 'Fall_Unarmed');
+    if (fall) {
+      const armedFall = fall.clone();
+      armedFall.name = 'Fall_Armed';
+      clips.push(armedFall);
     }
     return clips;
-  }
-
-  /** Load the chest pickup clip before gameplay so opening the staff chest
-   * never starts an FBX download or retarget pass on a playable frame. */
-  public async loadStaffPickupClip(targetRoot: THREE.Object3D): Promise<THREE.AnimationClip | null> {
-    try {
-      return await this.loadAndRetargetClip(
-        `${import.meta.env.BASE_URL}assets/characters/Taking_item_nowood.fbx?v=pickup-v9`,
-        'TakeItem',
-        targetRoot,
-        this.playerTranslationScale
-      );
-    } catch (error) {
-      console.warn('[AssetManager] Staff pickup animation could not be prepared before gameplay.', error);
-      return null;
-    }
   }
 
   private async loadStaffModel(): Promise<THREE.Group | null> {
@@ -629,38 +651,27 @@ export class AssetManager {
     return this.loadAndRetargetClip(url, 'Continue', targetRoot, this.playerTranslationScale);
   }
 
-  /** Prepare support clips before gameplay, never in a timed mid-play burst. */
+  /** Prefer compact track-only payloads so support animations never parse FBX during play. */
   public async loadGameplaySupportClips(targetRoot: THREE.Object3D): Promise<THREE.AnimationClip[]> {
-    const clips: THREE.AnimationClip[] = [];
-    const specs: Array<[string, string, string]> = [
-      ['continue.fbx', 'Continue', '20261027-gameover'],
-      ['Falling To Landing.fbx', 'Wukong_NoWood_HardLanding', '20261026-supplemental'],
-      ['esquivar_paso_atras.fbx', 'Dodge_Back', '20261026-supplemental'],
-      ['Swing To Land.fbx', 'Swing_To_Land', '20261026-supplemental'],
-      ['Swing To Land2.fbx', 'Swing_To_Land2', '20261026-supplemental'],
+    const specs: Array<[string, string, string, string]> = [
     ];
-    for (const [file, name, version] of specs) {
-      // FBX parsing and retargeting are main-thread work. Yield between each
-      // optional clip so a background preparation never batches several rigs
-      // into a single long frame on mobile devices.
-      await new Promise<void>((resolve) => {
-        const ric = (window as any).requestIdleCallback as ((cb: () => void, options?: { timeout: number }) => number) | undefined;
-        if (ric) ric(resolve, { timeout: 2500 });
-        else window.setTimeout(resolve, 350);
-      });
-      try {
-        const clip = await this.loadAndRetargetClip(
-          `${import.meta.env.BASE_URL}assets/characters/wukong/${encodeURIComponent(file)}?v=${version}`,
-          name,
-          targetRoot,
-          this.playerTranslationScale,
-        );
-        if (clip?.tracks.length) clips.push(clip);
-      } catch (error) {
-        console.warn(`[AssetManager] Optional support animation ${name} could not be prepared.`, error);
+    const entries = await Promise.all(specs.map(async ([compactFile, sourceFile, name, version]) => {
+      let clip = await this.loadStartupClipData(`assets/characters/wukong/${compactFile}`, name, targetRoot);
+      if (!clip) {
+        try {
+          clip = await this.loadAndRetargetClip(
+            `${import.meta.env.BASE_URL}assets/characters/wukong/${encodeURIComponent(sourceFile)}?v=${version}`,
+            name,
+            targetRoot,
+            this.playerTranslationScale,
+          );
+        } catch (error) {
+          console.warn(`[AssetManager] Optional support animation ${name} could not be prepared.`, error);
+        }
       }
-    }
-    return clips;
+      return clip;
+    }));
+    return entries.filter((clip): clip is THREE.AnimationClip => !!clip?.tracks.length);
   }
 
   /** Load nonessential animation variants after the initial playable encounter. */

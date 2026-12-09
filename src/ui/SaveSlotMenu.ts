@@ -132,6 +132,7 @@ export class SaveSlotMenu {
     screen.querySelector('#save-slot-confirm-yes')!.addEventListener('click', () => this.confirmPendingAction());
     screen.addEventListener('keydown', (event) => this.handleKeydown(event));
     window.addEventListener('resize', this.resizeHandler, { passive: true });
+
   }
 
   public open(mode: SaveSlotMenuMode, action: SlotAction, onBack: () => void = () => undefined): void {
@@ -159,8 +160,10 @@ export class SaveSlotMenu {
     this.screen.classList.remove('hidden');
     document.getElementById('pause-screen')?.classList.add('save-slot-paused');
     window.setTimeout(() => this.grid.querySelector<HTMLButtonElement>('.save-slot-primary:not(:disabled)')?.focus() ?? this.screen.querySelector<HTMLButtonElement>('#save-slot-back')?.focus(), 0);
+    // Keep preview GLB fetch/parse out of startup and gameplay. The CSS covers
+    // are ready synchronously; the optional 3D books load only while this menu
+    // is already covering the game.
     void this.loadModels();
-    this.startRenderLoop();
   }
 
   public close(notify = false): void {
@@ -659,7 +662,7 @@ export class SaveSlotMenu {
       const modelFrame = document.createElement('div');
       modelFrame.className = 'save-slot-model-frame';
       modelFrame.dataset.preview = String(slotId);
-      modelFrame.innerHTML = '<span class="save-slot-model-loading">Libro 3D</span>';
+      modelFrame.innerHTML = `<div class="save-slot-book-placeholder" aria-hidden="true"><span class="save-slot-book-kicker">${data ? 'AVENTURA GUARDADA' : 'NUEVA AVENTURA'}</span><span class="save-slot-book-seal">☼</span><span class="save-slot-book-title">REINO<br>CELESTIAL</span><span class="save-slot-book-rule"></span></div>`;
       const head = document.createElement('div');
       head.className = 'save-slot-card-heading';
       const name = document.createElement('h3');
@@ -699,7 +702,6 @@ export class SaveSlotMenu {
       this.grid.appendChild(card);
       this.syncPreviewModel(slotId, !!data);
     }
-    if (this.renderer) requestAnimationFrame(() => this.renderFrame(performance.now(), true));
   }
 
   private primaryLabel(hasSave: boolean): string {
@@ -795,7 +797,7 @@ export class SaveSlotMenu {
       this.renderFrame(performance.now(), true);
     }).catch((error: unknown) => {
       console.error('[SaveSlots] Could not load the save-book models.', error);
-      this.grid.querySelectorAll<HTMLElement>('.save-slot-model-loading').forEach((node) => { node.textContent = 'Modelo no disponible'; });
+      this.grid.querySelectorAll<HTMLElement>('.save-slot-book-placeholder').forEach((node) => node.classList.add('is-fallback'));
     }).finally(() => { this.modelLoads = null; });
     return this.modelLoads;
   }
@@ -819,7 +821,7 @@ export class SaveSlotMenu {
     book.rotation.x = -0.18;
     group.add(book);
     const frame = this.grid.querySelector<HTMLElement>(`[data-preview="${slotId}"]`);
-    frame?.querySelector('.save-slot-model-loading')?.remove();
+    frame?.querySelector('.save-slot-book-placeholder')?.classList.add('is-ready');
   }
 
   private startRenderLoop(): void {

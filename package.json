@@ -1,22 +1,105 @@
 {
   "name": "magic-academy-3d",
   "private": true,
-  "version": "0.0.72",
+  "version": "0.0.127",
+  "description": "Windows desktop edition of La Leyenda de Wukong",
+  "author": "Lisar Studio",
   "type": "module",
+  "main": "electron/main.cjs",
   "scripts": {
     "dev": "vite",
     "dev:developer": "vite --host 0.0.0.0",
     "build": "tsc && vite build",
     "build:public": "tsc && vite build --mode production",
-    "preview": "vite preview"
+    "build:pages:incremental": "tsc && node scripts/build-pages-incremental.mjs",
+    "build:desktop": "tsc && vite build --mode desktop --outDir dist-desktop",
+    "build:desktop:incremental": "tsc && node scripts/build-pages-incremental.mjs desktop",
+    "assets:foliage-lods": "node scripts/generate-croton-foliage-lod.mjs",
+    "assets:grass-lods": "node scripts/generate-grass-lods.mjs",
+    "assets:pavilion-lod": "node scripts/generate-pavilion-lod.mjs",
+    "assets:temple-lod": "node scripts/generate-temple-lod.mjs",
+    "assets:temple-far-lod": "node scripts/generate-temple-lod.mjs far",
+    "test": "node scripts/verify-progression-runtime.mjs && node scripts/verify-compact-animation-assets.mjs && node scripts/verify-animation-uprightness.mjs && node scripts/verify-boss-hud-runtime.mjs && node scripts/verify-startup-handoff.mjs && node scripts/verify-crypt-save-restore.mjs && node scripts/verify-chest-cinematic.mjs && node scripts/verify-attack-input-release.mjs",
+    "preview": "vite preview",
+    "start:desktop": "electron .",
+    "package:windows": "npm run build:desktop && electron-builder --win nsis portable",
+    "package:mac": "npm run build:desktop && electron-builder --mac zip --config electron-builder.mac.json"
+  },
+  "build": {
+    "appId": "com.lisarstudio.wukong",
+    "productName": "Wukong - Los Sellos del Reino Celestial",
+    "asar": true,
+    "compression": "maximum",
+    "directories": {
+      "buildResources": "build-resources",
+      "output": "release/windows"
+    },
+    "files": [
+      "electron/**/*",
+      "dist-desktop/**/*",
+      "!dist-desktop/assets/environment/japanese-walkthrough-fort.glb",
+      "!dist-desktop/assets/environment/japanese-walkthrough-gate-lite.glb",
+      "!dist-desktop/assets/cinematics/optimized/wukong-intro-desktop-celestial.mp4",
+      "!dist-desktop/assets/cinematics/optimized/wukong-intro-mobile-celestial.mp4",
+      "!dist-desktop/assets/cinematics/optimized/wukong-menu-idle-desktop-celestial.mp4",
+      "build-resources/wukong.ico",
+      "build-resources/wukong-app-icon.icns",
+      "package.json"
+    ],
+    "win": {
+      "executableName": "Wukong",
+      "icon": "build-resources/wukong.ico",
+      "target": [
+        "nsis",
+        "portable"
+      ]
+    },
+    "mac": {
+      "icon": "build-resources/wukong-app-icon.icns",
+      "target": [
+        {
+          "target": "zip",
+          "arch": [
+            "arm64",
+            "x64"
+          ]
+        }
+      ],
+      "category": "public.app-category.adventure-games",
+      "identity": null,
+      "hardenedRuntime": false,
+      "gatekeeperAssess": false
+    },
+    "nsis": {
+      "artifactName": "Wukong_Setup.exe",
+      "installerSidebar": "build-resources/installer-wukong-sidebar.bmp",
+      "include": "build-resources/installer.nsh",
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Wukong",
+      "installerIcon": "build-resources/wukong.ico",
+      "uninstallerIcon": "build-resources/wukong.ico",
+      "installerHeaderIcon": "build-resources/wukong.ico",
+      "deleteAppDataOnUninstall": false
+    },
+    "portable": {
+      "artifactName": "Wukong_Portable.exe"
+    }
   },
   "devDependencies": {
+    "@fontsource/cinzel": "^5.2.6",
+    "@fontsource/cinzel-decorative": "^5.2.6",
+    "@fontsource/quicksand": "^5.2.6",
     "@types/three": "^0.185.4",
+    "electron": "45.4.1",
+    "electron-builder": "26.18.0",
+    "jsdom": "^30.0.1",
+    "meshoptimizer": "~1.1.1",
     "three": "^0.185.1",
     "typescript": "~6.0.2",
     "vite": "^5.4.11"
-  },
-  "dependencies": {
-    "jsdom": "^30.0.1"
   }
 }

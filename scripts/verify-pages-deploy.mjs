@@ -1,5 +1,12 @@
+import { readFile } from 'node:fs/promises';
+
 const site = new URL(process.env.PAGES_URL || 'https://lisarstudio.github.io/magic-academy-3d/');
 const expectedCommit = process.env.GITHUB_SHA?.toLowerCase();
+const packageMetadata = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+const expectedVersion = process.env.EXPECTED_VERSION || packageMetadata.version;
+const expectedBuildId = process.env.EXPECTED_BUILD_ID;
+const maxAttempts = Math.max(1, Number(process.env.VERIFY_ATTEMPTS) || 24);
+const retryDelayMs = Math.max(0, Number(process.env.VERIFY_INTERVAL_MS) || 10_000);
 if (!expectedCommit) throw new Error('GITHUB_SHA is required to verify the deployed version.');
 
 async function get(url, method = 'GET') {
@@ -24,25 +31,31 @@ const criticalAssets = [
   'assets/ui/boss_nezha-x_hud.png',
   'assets/ui/boss_nezha-x_hud-transparent.png',
   'assets/music/Silvio_OST.mp3',
+  'assets/music/crab-boss-theme.mp3',
   'assets/save-slots/empty-game.glb',
   'assets/save-slots/saved-game.glb',
+  'assets/environment/wukong-chinese-high-house-lod.glb',
+  'assets/characters/wukong/run-unarmed.json',
+  'assets/ui/wukong-loading-background-4s.mp4',
+  'assets/story/history_ost.mp3',
+  ...Array.from({ length: 10 }, (_, index) => `assets/ui/level_${index + 1}_card.png`),
   ...missionAssets,
 ];
 
 let verified;
 let lastFailure = 'Pages did not serve the expected manifest.';
-for (let attempt = 1; attempt <= 24; attempt++) {
+for (let attempt = 1; attempt <= maxAttempts; attempt++) {
   try {
     const versionUrl = new URL(`version.json?verify=${expectedCommit}-${Date.now()}`, site);
     const versionResponse = await get(versionUrl);
     if (!versionResponse.ok) {
       lastFailure = `Version endpoint returned HTTP ${versionResponse.status}.`;
-      console.log(`${lastFailure} Waiting (${attempt}/24).`);
+      console.log(`${lastFailure} Waiting (${attempt}/${maxAttempts}).`);
     } else {
       const manifest = await versionResponse.json();
-      if (manifest.commit !== expectedCommit) {
-        lastFailure = `Pages serves commit ${manifest.commit ?? 'without a commit SHA'}.`;
-        console.log(`${lastFailure} Waiting (${attempt}/24).`);
+      if (manifest.commit !== expectedCommit || manifest.version !== expectedVersion || (expectedBuildId && manifest.buildId !== expectedBuildId)) {
+        lastFailure = `Pages serves version ${manifest.version ?? 'unknown'} at commit ${manifest.commit ?? 'without a commit SHA'}${manifest.buildId ? `, build ${manifest.buildId}` : ''}; expected ${expectedVersion} at ${expectedCommit}${expectedBuildId ? `, build ${expectedBuildId}` : ''}.`;
+        console.log(`${lastFailure} Waiting (${attempt}/${maxAttempts}).`);
       } else {
         const htmlResponse = await get(site);
         if (!htmlResponse.ok) {
@@ -72,14 +85,14 @@ for (let attempt = 1; attempt <= 24; attempt++) {
             }
           }
         }
-        console.log(`${lastFailure} Waiting (${attempt}/24).`);
+        console.log(`${lastFailure} Waiting (${attempt}/${maxAttempts}).`);
       }
     }
   } catch (error) {
     lastFailure = `Pages verification request failed: ${error instanceof Error ? error.message : String(error)}.`;
-    console.log(`${lastFailure} Waiting (${attempt}/24).`);
+    console.log(`${lastFailure} Waiting (${attempt}/${maxAttempts}).`);
   }
-  if (attempt < 24) await new Promise((resolve) => setTimeout(resolve, 10000));
+  if (attempt < maxAttempts) await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
 }
 
 if (!verified) throw new Error(`Published version did not pass live verification: ${lastFailure}`);

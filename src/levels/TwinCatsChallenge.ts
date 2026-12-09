@@ -484,6 +484,25 @@ export class TwinCatsChallenge {
       // origin so GLB pivot offsets cannot bury the cat in sloped terrain.
       const model = new THREE.Group();
       model.add(gltf.scene);
+      // This collectible uses a metallic-roughness texture. The source GLB
+      // leaves metallicFactor at its default (1), which makes the gold read
+      // nearly black in this level's night lighting because there is no
+      // environment map to reflect. Keep the authored maps and colors, but
+      // lower the global metal response and add a restrained warm self-light
+      // so the original gold/red/green detail remains legible in shadow.
+      gltf.scene.traverse((object) => {
+        const mesh = object as THREE.Mesh;
+        if (!mesh.isMesh) return;
+        const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+        materials.forEach((material) => {
+          if (!(material instanceof THREE.MeshStandardMaterial)) return;
+          material.metalness = Math.min(material.metalness, 0.38);
+          material.roughness = Math.max(material.roughness, 0.42);
+          material.emissive.set(0x38200b);
+          material.emissiveIntensity = 0.42;
+          material.needsUpdate = true;
+        });
+      });
       model.updateMatrixWorld(true);
       const sourceBounds = new THREE.Box3().setFromObject(model);
       const sourceSize = sourceBounds.getSize(new THREE.Vector3());

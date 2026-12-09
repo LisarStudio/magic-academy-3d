@@ -1,0 +1,31 @@
+{
+  "appId": "com.lisarstudio.wukong",
+  "productName": "Wukong - Los Sellos del Reino Celestial",
+  "asar": true,
+  "compression": "maximum",
+  "directories": {
+    "buildResources": "build-resources",
+    "output": "release/mac"
+  },
+  "files": [
+    "electron/**/*",
+    "dist-desktop/**/*",
+    "!dist-desktop/assets/environment/japanese-walkthrough-fort.glb",
+    "!dist-desktop/assets/environment/japanese-walkthrough-gate-lite.glb",
+    "!dist-desktop/assets/cinematics/optimized/wukong-intro-desktop-celestial.mp4",
+    "!dist-desktop/assets/cinematics/optimized/wukong-intro-mobile-celestial.mp4",
+    "!dist-desktop/assets/cinematics/optimized/wukong-menu-idle-desktop-celestial.mp4",
+    "build-resources/wukong-app-icon.icns",
+    "package.json"
+  ],
+  "mac": {
+    "icon": "build-resources/wukong-app-icon.icns",
+    "target": [
+      { "target": "zip", "arch": ["arm64", "x64"] }
+    ],
+    "category": "public.app-category.adventure-games",
+    "identity": null,
+    "hardenedRuntime": false,
+    "gatekeeperAssess": false
+  }
+}

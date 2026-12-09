@@ -19,7 +19,12 @@ import { MobileTouchControls } from '../ui/MobileTouchControls';
 import { MainMenu, type MenuState, type StartMode } from '../ui/MainMenu';
 import { isLowPowerDevice, isMobileDevice, renderPixelRatio } from './DevicePerformance';
 import { RuntimeDiagnostics } from './RuntimeDiagnostics';
+import { prepareStartupHandoff } from './StartupHandoff';
+import { warmVisibleSceneShaders } from './SceneShaderWarmup';
 import { getActiveSaveSlot, getSaveSlots, setSaveSlot, type SaveData } from './SaveSlotStore';
+import { CAMPAIGN_CARDS, CAMPAIGN_LEVEL_COUNT, highestUnlockedLevel, isCampaignRewardComplete } from './LevelProgression';
+import { LEVEL_PROGRESS_KEY_IDS } from '../collectibles/KeyAssetCatalog';
+import { getSaveProgress } from './GameProgress';
 
 export class Game {
   private sceneManager: SceneManager;
@@ -50,7 +55,10 @@ export class Game {
   private renderQuality = 1;
   private gameplayPrepared = false;
   private gameplayPreparation: Promise<void> | null = null;
-  private optionalSupportClipsScheduled = false;
+  private firstGameplayWorldAssetsPreparation: Promise<void> | null = null;
+  private startupPrefetchStarted = false;
+  private grassStreamingScheduled = false;
+  private deferredAnimationStreamingScheduled = false;
   private pendingSaveTimer: number | null = null;
   private pendingSaveUsesIdleCallback = false;
   private activeSaveSlot = getActiveSaveSlot();
@@ -61,7 +69,13 @@ export class Game {
   private performanceSampleElapsed = 0;
   private performanceAdjustCooldown = 0;
   private fastFrameSeconds = 0;
+  private sustainedSlowFrameSeconds = 0;
+  private sustainedFastFrameSeconds = 0;
+  private adaptiveGrassReduced = false;
+  private adaptiveShadowsDisabled = false;
   private loopFrameScheduled = false;
+  private loopFailureReported = false;
+  private firstGameplayFrameWaiter: (() => void) | null = null;
   private contextRestoreHandler: (() => void) | null = null;
   private gameOverActive = false;
   private gameOverElapsed = 0;
@@ -75,12 +89,24 @@ export class Game {
   private continueAllKeysPromptElapsed = 0;
   private suppressProgressWrites = false;
   private pauseProgressTransitionActive = false;
+  private exitBridgePromptActive = false;
+  private exitCinematicActive = false;
+  private progressionKeyIds = new Set<string>();
+  private completedLevelIds = new Set<string>();
+  private level1ToLevel2StorySeen = false;
+  private level1ToLevel2StoryFlow: Promise<void> | null = null;
+  private pendingLevelUnlocks = new Set<number>();
 
   constructor(canvas: HTMLCanvasElement) {
     this.sceneManager = new SceneManager(canvas);
-    // Start phones and lower-power computers with some GPU headroom instead of
-    // waiting for the first slow gameplay frames to trigger adaptive scaling.
-    this.renderScale = isMobileDevice() ? 0.88 : isLowPowerDevice() ? 0.92 : 1;
+    // Start every platform with GPU headroom instead of giving the first
+    // gameplay frame full native resolution while shaders and materials are
+    // being initialized. Sustained headroom raises scale gradually to 1x.
+    // This particularly avoids a first-second resolution drop on discrete
+    // GPUs, where the shader compilation burst arrives before the adaptive
+    // controller has enough frame samples.
+    this.renderScale = isMobileDevice() ? 0.84 : 0.82;
+    this.adaptiveShadowsDisabled = this.sceneManager.integratedGraphics;
     this.applyRenderResolution();
     this.diagnostics = new RuntimeDiagnostics();
     this.diagnostics.attachRenderer(canvas);
@@ -118,6 +144,18 @@ export class Game {
           this.hud.hideBossHealth();
           this.level01?.cancelLetterChallenge();
         }
+        // The main menu is the last safe cover before a new game. Prepare the
+        // playable scene there so skipping all story pages cannot expose a
+        // long blocking load screen before gameplay.
+        if (state === 'MenuIdle' && !this.startupPrefetchStarted && !this.gameplayPrepared) {
+          this.startupPrefetchStarted = true;
+          void this.ensureGameplayPrepared()
+            .then(() => this.prepareFirstGameplayWorldAssets())
+            .catch((error: unknown) => {
+              this.startupPrefetchStarted = false;
+              console.error('[Game] Could not prefetch the first playable scene during menu idle:', error);
+            });
+        }
       },
       onStartIntroMusic: () => this.audioManager.startIntroMusic(),
       onBeginTransition: (_mode, slotId) => {
@@ -125,16 +163,64 @@ export class Game {
         this.hud.hideBossHealth();
         this.audioManager.resume();
         this.inputManager.resetInputs();
-        if (!this.hud.isTouchDevice()) this.inputManager.requestPointerLock();
+        // Keep the pointer available for the story and transition controls.
+        // Gameplay captures it on the first direct click over the canvas.
+        this.inputManager.exitPointerLock();
+        // Start building the first playable level on the New Game click,
+        // before the transition movie and story. If the player advances the
+        // story quickly, this earlier head start keeps the loading handoff
+        // from beginning with the expensive work still queued.
+        void this.ensureGameplayPrepared().catch((error: unknown) => {
+          console.error('[Game] Gameplay preparation failed after starting a new game:', error);
+        });
+        void this.ensureGameplayPrepared().then(() => this.prepareFirstGameplayWorldAssets()).catch((error: unknown) => {
+          console.error('[Game] First-level visual preparation failed during the transition:', error);
+        });
       },
       onTransitionVideoReady: () => {
+        // Prepare new and continued games beneath their transition video and
+        // story so the final loading animation only covers the remaining work.
         void this.ensureGameplayPrepared().catch((error: unknown) => {
           console.error('[Game] Gameplay preparation failed during the start cinematic:', error);
         });
+        void this.ensureGameplayPrepared().then(() => this.prepareFirstGameplayWorldAssets()).catch((error: unknown) => {
+          console.error('[Game] First-level visual preparation failed during the start cinematic:', error);
+        });
+      },
+      onNarrativeStart: () => this.audioManager.fadeOutForNarrative(),
+      onIntroPrologueStart: () => {
+        const startedAt = performance.now();
+        this.mainMenu.primeInGameLoadingAnimation();
+        void this.ensureGameplayPrepared().then(() => {
+          void this.prepareFirstGameplayWorldAssets().catch((error: unknown) => {
+            console.error('[Game] First-level visual preparation failed during the story prologue:', error);
+          });
+          console.info('[StartupPerf] First level prepared during the story prologue', {
+            durationMs: +(performance.now() - startedAt).toFixed(1),
+          });
+        }).catch((error: unknown) => {
+          console.error('[Game] Gameplay preparation failed during the story prologue:', error);
+        });
       },
       onTransitionComplete: async (mode, slotId) => {
-        this.mainMenu.setInGameLoadingIndeterminate('Cargando a Wukong…');
-        await this.ensureGameplayPrepared();
+        const handoffStartedAt = performance.now();
+        // Keep the gameplay score audible under the original loading screen,
+        // rather than starting it only after the level has finished preparing.
+        this.audioManager.startGameplayMusic();
+        // Trees, grass instances, and distant landmarks are presentation-only:
+        // their network/GLTF decode and placement can take far longer than the
+        // loading movie on slower PCs. They have already been warming beneath
+        // the story; if a player skips it, keep them streaming in the
+        // background instead of trapping the player on the loading card.
+        await prepareStartupHandoff(
+          () => this.ensureGameplayPrepared(),
+          () => this.prepareFirstGameplayWorldAssets(),
+          (error) => console.error('[Game] Optional first-level scenery preparation failed:', error),
+        );
+        console.info('[StartupPerf] In-game loading wait after story', {
+          durationMs: +(performance.now() - handoffStartedAt).toFixed(1),
+          optionalScenery: 'streaming in background',
+        });
         if (mode === 'continue') {
           this.suppressProgressWrites = true;
           let loaded = false;
@@ -143,16 +229,17 @@ export class Game {
           if (!loaded) throw new Error(`No se pudo restaurar la partida ${slotId + 1}.`);
           const save = getSaveSlots()[slotId];
           if (!save) throw new Error(`La ranura ${slotId + 1} dejó de estar disponible.`);
-          await this.mainMenu.presentLevelProgress(save, slotId, (selectedSlot) => {
-            const before = getSaveSlots()[selectedSlot]?.timestamp ?? 0;
-            this.saveGameNow(false, selectedSlot);
-            const written = getSaveSlots()[selectedSlot];
-            return !!written && written.slotId === selectedSlot && (Number(written.timestamp) || 0) >= before;
-          });
+          // Continue resumes the saved slot directly after loading. The
+          // progress-review presentation is reserved for level exits.
           this.beginGameplay(mode, slotId, true);
         } else this.beginGameplay(mode, slotId);
-        this.sceneManager.render();
+        // Do not synchronously draw the full level here. The first WebGL
+        // submission compiles every visible environment material and can
+        // monopolize the main thread for many seconds on software or mobile
+        // GPUs, freezing the loading video and its progress bar. The normal
+        // gameplay RAF renders after MainMenu removes the loading veil.
       },
+      onGameplayFrameReady: () => this.waitForFirstGameplayFrame(),
       onSaveSlotAction: (mode, slotId) => {
         try {
           if (mode === 'save') {
@@ -176,12 +263,13 @@ export class Game {
         this.audioManager.setMusicVolume(music);
         this.audioManager.setSFXVolume(effects);
         this.renderQuality = quality;
-        this.level01?.setGrassQuality(quality);
+        this.level01?.setGrassQuality(this.adaptiveGrassReduced ? Math.min(quality, 0.65) : quality);
         this.applyRenderResolution();
         this.sceneManager.renderer.setSize(window.innerWidth, window.innerHeight);
       },
       onSelect: () => this.audioManager.playMenuSelect(),
       onProgressCoinTick: (index) => this.audioManager.playProgressCoinTick(index),
+      consumeLevelUnlockAnimation: (level) => this.consumeLevelUnlockAnimation(level),
       onReturnToMenu: () => { void this.audioManager.startIntroMusic(); }
     });
     this.assetManager.onProgress = (loaded, total, url) => this.mainMenu.setInGameLoadingProgress(loaded, total, url, 'Cargando a Wukong');
@@ -239,7 +327,8 @@ export class Game {
       this.mainMenu.showLoadingError(message, () => void this.retryIntroMedia());
     }
 
-    // Gameplay resources are loaded only after the start cinematic, under the in-game loading UI.
+    // The first-level scene is prefetched during menu idle time, then kept warm
+    // under the start cinematic and story if preparation is still in progress.
   }
 
   private async prepareGameplay(): Promise<void> {
@@ -260,19 +349,13 @@ export class Game {
     this.animationController = new AnimationController(playerData.model, playerData.clips);
     this.sceneManager.scene.add(playerData.model);
     this.player = new PlayerController(playerData.model as THREE.Group, this.animationController, playerData.staffModel);
-    // Prepare the chest pickup animation alongside level initialization. Loading
-    // or retargeting its FBX on the first chest interaction caused a visible hitch.
-    const staffPickupClipPromise = this.assetManager.loadStaffPickupClip(this.player.mesh);
-    // Core combat/traversal clips are part of readiness. Parse them while the
-    // loading transition is still covering the world so the first attacks,
-    // jumps and hit reactions never compete with live gameplay frames.
-    const gameplayClipsPromise = this.assetManager.loadDeferredStartupClips(this.player.mesh);
     this.player.isControlsLocked = true;
     this.player.isMovementLocked = true;
     this.player.onLivesChange = (lives) => this.hud.setLives(lives);
     this.player.onStaminaChange = (value, max, visible) => this.hud.setStamina(value, max, visible);
     this.hud.setStamina(this.player.stamina, 100, false);
     this.player.onGameOver = () => this.enterGameOver();
+    this.player.onAbyssRespawn = () => this.checkpointManager?.getActiveCheckpointPosition();
     this.inputManager.onPlayerCommand = () => this.player?.interruptHitReactionForCommand(this.inputManager);
     // Interactions are valid during an attack animation. The HUD prompt and
     // world triggers remain gated by locks/pause, while combat's separate
@@ -332,42 +415,26 @@ export class Game {
     // frame for another multi-megabyte FBX download and retarget pass.
     const levelInitializationStartedAt = performance.now();
     await this.level01.init();
-    const staffPickupClip = await staffPickupClipPromise;
-    if (staffPickupClip?.tracks.length) this.animationController.addClips([staffPickupClip]);
-    const gameplayClips = await gameplayClipsPromise;
-    this.animationController.addClips(gameplayClips);
     console.info('[StartupPerf] Level initialization ready', {
       durationMs: +(performance.now() - levelInitializationStartedAt).toFixed(1),
       totalMs: +(performance.now() - preparationStartedAt).toFixed(1),
     });
 
-    // The hidden crypt is not part of the opening route. Do not make every
-    // start compile its entire material set; the optional warmup is scheduled
-    // after play begins when the device has an idle window.
+    // Optional animation batches are scheduled after gameplay stabilizes;
+    // parsing and retargeting them alongside the first visible frames caused
+    // CPU spikes on PCs with limited headroom.
 
-    // Optional traversal/continue clips stay out of readiness; core gameplay
-    // clips above are prepared before the loading screen gives control back.
+    // Support clips are presentation polish, not a prerequisite for control.
+    // Their compact versions normally finish under the story; if a file is
+    // absent, the optional legacy fallback must never hold the loading screen.
 
     // Focus camera on target AFTER the level is initialized and player is spawned at Checkpoint 0!
     this.cameraController.setTarget(this.player.mesh);
     this.cameraController.snapBehindTarget(true);
 
-    // Warm the equipped staff's shader while the loading UI is still visible.
-    // This keeps the first chest pickup from triggering a shader compilation
-    // during active gameplay.
-    let staffWarmup: THREE.Group | null = null;
-    try {
-      const warmScene = new THREE.Scene();
-      staffWarmup = this.player.cloneStaffProp('staff_shader_warmup');
-      if (staffWarmup) {
-        warmScene.add(staffWarmup);
-        await this.sceneManager.renderer.compileAsync(warmScene, this.sceneManager.camera, this.sceneManager.scene);
-      }
-    } catch (error) {
-      console.warn('[Game] Staff shader warmup failed during loading; renderer fallback remains available.', error);
-    } finally {
-      staffWarmup?.removeFromParent();
-    }
+    // Do not await a separate shader warmup here: on some Electron/GPU driver
+    // combinations compileAsync can remain pending even after the level is
+    // ready. The covered scene render at the handoff compiles visible shaders.
 
     // 6. Bind Player & HUD Status Callbacks
     this.player.onHealthChange = (hp, maxHp) => this.hud.setHealth(hp, maxHp);
@@ -626,6 +693,75 @@ export class Game {
     return this.gameplayPreparation!;
   }
 
+  /** Warm the essential opening environment while the intro still masks the world. */
+  private prepareFirstGameplayWorldAssets(): Promise<void> {
+    if (this.firstGameplayWorldAssetsPreparation) return this.firstGameplayWorldAssetsPreparation;
+    const level = this.level01;
+    if (!level) return Promise.resolve();
+    const startedAt = performance.now();
+    const preparation = Promise.all([
+      level.waitForInitialEnvironmentAssets(),
+      level.loadIntroEnvironmentAssets(),
+    ]).then(async () => {
+      // Build the compact pavilion and temple distance meshes before the
+      // story ends. Otherwise the first gameplay RAF can submit the complete
+      // landmarks and compile hundreds of visible material variants at once.
+      await level.prepareOpeningDistanceLods();
+      // The staff GLB is already loaded with the player. Upload its small set
+      // of shared textures behind the story veil instead of on the first chest
+      // render, which otherwise caused a long visible hitch on some GPUs.
+      this.player?.prewarmStaffTextures(this.sceneManager.renderer);
+      // Texture upload does not compile the staff's material programs. Compile
+      // the presentation prop behind the intro as well so pressing E never
+      // triggers a first-use shader compilation pause beside the chest.
+      await this.player?.prewarmStaffShaders(
+        this.sceneManager.renderer,
+        this.sceneManager.camera,
+        this.sceneManager.scene
+      );
+      // Prime the exact first new-game camera pose and nearby gameplay
+      // materials behind the story. The live camera is still at the menu/story
+      // framing here; warming that view left the temple-overview meshes cold,
+      // which forced a large synchronous shader compile on the first gameplay
+      // render after the loading veil disappeared.
+      // Compiling the whole level took 12.3 s on the mobile emulation and could
+      // keep competing with gameplay if the player skipped the story quickly.
+      const sceneShaderStartedAt = performance.now();
+      const playerFocus = new THREE.Vector3(0, 0.2, 10);
+      const openingCamera = this.sceneManager.camera.clone();
+      const openingLookAt = playerFocus.clone().add(new THREE.Vector3(0, 1.65, 0));
+      // beginGameplay('new') snaps into the regular third-person gameplay
+      // distance. Match that first frame without moving the live story camera
+      // or player.
+      openingCamera.position.copy(openingLookAt).add(new THREE.Vector3(
+        0,
+        Math.sin(0.22) * 5.5,
+        Math.cos(0.22) * 5.5,
+      ));
+      openingCamera.lookAt(openingLookAt);
+      openingCamera.updateMatrixWorld(true);
+      const shaderWarmup = await warmVisibleSceneShaders(
+        this.sceneManager.renderer,
+        this.sceneManager.scene,
+        openingCamera,
+        playerFocus,
+        8,
+        200,
+        this.player ? [this.player.mesh] : [],
+      );
+      console.info('[StartupPerf] First gameplay scene shaders ready', {
+        durationMs: +(performance.now() - sceneShaderStartedAt).toFixed(1),
+        ...shaderWarmup,
+      });
+      console.info(`[StartupPerf] Opening environment and distance LODs ready in ${(performance.now() - startedAt).toFixed(1)} ms; vegetation stays deferred.`);
+    });
+    this.firstGameplayWorldAssetsPreparation = preparation;
+    void preparation.catch(() => {
+      if (this.firstGameplayWorldAssetsPreparation === preparation) this.firstGameplayWorldAssetsPreparation = null;
+    });
+    return preparation;
+  }
+
   private initUIListeners(): void {
     const btnReplay = document.getElementById('btn-replay');
     const btnContinue = document.getElementById('btn-victory-continue');
@@ -633,6 +769,8 @@ export class Game {
     document.getElementById('btn-retry-in-game-loading')?.addEventListener('click', () => window.location.reload());
     document.getElementById('btn-life-continue')?.addEventListener('click', () => this.continueAfterGameOver());
     document.getElementById('btn-life-abandon')?.addEventListener('click', () => this.abandonAfterGameOver());
+    document.getElementById('btn-exit-bridge-no')?.addEventListener('click', () => this.resolveExitBridgePrompt(false));
+    document.getElementById('btn-exit-bridge-yes')?.addEventListener('click', () => this.resolveExitBridgePrompt(true));
     this.inputManager.onPauseToggle = () => {
       if (this.menuState !== 'Playing') return;
       this.togglePause();
@@ -678,14 +816,21 @@ export class Game {
 
   private beginGameplay(mode: StartMode, slotId = this.activeSaveSlot, alreadyLoaded = false): void {
     this.activeSaveSlot = slotId;
+    this.hud.hideVictoryScreen();
+    if (this.level01?.stateFlags) this.level01.stateFlags.levelCompleted = false;
     this.hud.hideBossHealth();
     this.audioManager.resume();
     this.audioManager.startGameplayMusic();
     this.inputManager.resetInputs();
     this.gameOverActive = false;
+    this.player.isGameOverLocked = false;
     this.continueAllKeysPromptPending = false;
     this.continueAllKeysPromptElapsed = 0;
     if (mode === 'new') {
+      this.progressionKeyIds.clear();
+      this.completedLevelIds.clear();
+      this.pendingLevelUnlocks.clear();
+      this.level1ToLevel2StorySeen = false;
       this.playTimeBaseSeconds = 0;
       this.sessionPlayTimeSeconds = 0;
       this.player.lives = 3;
@@ -709,39 +854,98 @@ export class Game {
     this.player.isControlsLocked = false;
     this.player.forceIdle();
     this.cameraController.setTarget(this.player.mesh);
-    this.cameraController.snapBehindTarget(mode === 'new');
+    // Start at the regular third-person distance. A wide temple overview put
+    // hundreds of distant meshes into the first frame and caused a 7–50 s
+    // first-render stall on measured WebGL devices. The opening world has
+    // already had its nearby gameplay view prewarmed behind the story.
+    this.cameraController.snapBehindTarget(false);
     this.isPaused = false;
+    this.inputManager.setGameplayMouseLookEnabled(true);
+    // A prior interrupted teleport/crypt fade can leave the full-screen black
+    // layer opaque while the HUD remains above it. Always reset it at the
+    // gameplay handoff (Continue and New Game) before revealing the world.
+    void this.hud.fadeScreenIn(0);
     document.getElementById('pause-screen')?.classList.add('hidden');
     this.hud.showGameplayHUD();
     if (mode === 'new') this.saveGameNow(false, slotId);
-    // Keep startup interaction clear of the authored grass download, shader
-    // compilation and instance creation burst. The field builds only in idle
-    // time after the player has had a generous opening window to explore.
+    // Keep first contact with gameplay free of grass instance creation and
+    // first-use GPU work. Stream the decorative field only after the opening
+    // minute has settled and the frame rate has enough headroom.
+    this.scheduleDeferredGrassStreaming();
+    this.scheduleDeferredAnimationStreaming();
+  }
+
+  /** Load optional animation data only after the opening gameplay frame time settles. */
+  private scheduleDeferredAnimationStreaming(): void {
+    if (this.deferredAnimationStreamingScheduled || !this.level01 || !this.player) return;
+    this.deferredAnimationStreamingScheduled = true;
+    const waitForHeadroom = (): void => {
+      if (this.menuState !== 'Playing' || !this.isPaused || this.gameOverActive || document.hidden ||
+          this.sessionPlayTimeSeconds < 18 || this.currentFps < 57 || this.frameTimeAverageMs > 18.5 ||
+          this.player.isControlsLocked || this.player.isMovementLocked || this.player.isAttacking) {
+        window.setTimeout(waitForHeadroom, 3000);
+        return;
+      }
+      const loadBatch = async (): Promise<void> => {
+        if (this.menuState !== 'Playing' || !this.isPaused || this.gameOverActive || document.hidden ||
+            this.currentFps < 57 || this.frameTimeAverageMs > 18.5 ||
+            this.player.isControlsLocked || this.player.isMovementLocked || this.player.isAttacking) {
+          window.setTimeout(waitForHeadroom, 3000);
+          return;
+        }
+        try {
+          const clips = await this.assetManager.loadDeferredStartupClips(this.player.mesh);
+          if (clips.length) this.animationController.addClips(clips);
+          // Separate batches so parsing and mixer setup don't land together.
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 2500));
+          if (this.menuState !== 'Playing' || !this.isPaused || this.gameOverActive || document.hidden ||
+              this.currentFps < 57 || this.frameTimeAverageMs > 18.5) {
+            window.setTimeout(waitForHeadroom, 3000);
+            return;
+          }
+          const supportClips = await this.assetManager.loadGameplaySupportClips(this.player.mesh);
+          if (supportClips.length) this.animationController.addClips(supportClips);
+        } catch (error) {
+          console.warn('[Game] Optional animations could not be prepared.', error);
+        }
+      };
+      const idleWindow = window as Window & {
+        requestIdleCallback?: (callback: () => void, options?: { timeout: number }) => number;
+      };
+      if (idleWindow.requestIdleCallback) idleWindow.requestIdleCallback(() => void loadBatch(), { timeout: 5000 });
+      else window.setTimeout(() => void loadBatch(), 1000);
+    };
+    window.setTimeout(waitForHeadroom, 3000);
+  }
+
+  private scheduleDeferredGrassStreaming(): void {
+    if (this.grassStreamingScheduled || !this.level01) return;
+    this.grassStreamingScheduled = true;
     const idleWindow = window as Window & {
       requestIdleCallback?: (callback: () => void, options?: { timeout: number }) => number;
     };
-    window.setTimeout(() => {
-      if (idleWindow.requestIdleCallback) {
-        idleWindow.requestIdleCallback(() => { void this.level01.loadGrassInBackground(); }, { timeout: 45000 });
-      } else {
-        void this.level01.loadGrassInBackground();
+    const waitForHeadroom = (): void => {
+      if (this.menuState !== 'Playing' || this.isPaused || document.hidden || this.currentFps < 57 ||
+          this.frameTimeAverageMs > 18.5 || !this.level01?.canStreamDecorativeGrass()) {
+        window.setTimeout(waitForHeadroom, 5000);
+        return;
       }
-    }, 25000);
-    // Keep optional FBX parsing out of startup. Each clip loader is sequential
-    // and yields between files; this work starts only after the player has had
-    // time to enter the level, and failures do not affect the playable state.
-    if (!this.optionalSupportClipsScheduled) {
-      this.optionalSupportClipsScheduled = true;
-      window.setTimeout(() => {
-        const loadSupportClips = () => {
-          void this.assetManager.loadGameplaySupportClips(this.player.mesh)
-            .then((clips) => this.animationController.addClips(clips))
-            .catch((error) => console.warn('[Game] Optional support animations could not be prepared.', error));
-        };
-        if (idleWindow.requestIdleCallback) idleWindow.requestIdleCallback(loadSupportClips, { timeout: 45000 });
-        else loadSupportClips();
-      }, 60000);
-    }
+      const beginStreaming = (): void => {
+        if (this.menuState !== 'Playing' || this.isPaused || document.hidden || this.currentFps < 57 ||
+            this.frameTimeAverageMs > 18.5 || !this.level01?.canStreamDecorativeGrass()) {
+          window.setTimeout(waitForHeadroom, 5000);
+          return;
+        }
+        void this.level01.loadGrassInBackground(() => this.menuState === 'Playing' && !this.isPaused &&
+          !document.hidden && this.currentFps >= 57 && this.frameTimeAverageMs <= 18.5 &&
+          !!this.level01?.canStreamDecorativeGrass()).catch((error: unknown) => {
+          console.warn('[Grass] Deferred decorative field could not be streamed.', error);
+        });
+      };
+      if (idleWindow.requestIdleCallback) idleWindow.requestIdleCallback(beginStreaming);
+      else window.setTimeout(beginStreaming, 1000);
+    };
+    window.setTimeout(waitForHeadroom, 25000);
   }
 
   private performAirAttack(): void {
@@ -776,7 +980,9 @@ export class Game {
   private enterGameOver(): void {
     if (this.gameOverActive) return;
     this.gameOverActive = true;
+    this.player.isGameOverLocked = true;
     this.hud.hideBossHealth();
+    this.inputManager.setGameplayMouseLookEnabled(false);
     this.gameOverElapsed = 0;
     this.inputManager.exitPointerLock();
     this.player.velocity.set(0, 0, 0);
@@ -800,6 +1006,12 @@ export class Game {
   private continueAfterGameOver(): void {
     if (!this.gameOverActive) return;
     this.gameOverActive = false;
+    this.player.isGameOverLocked = false;
+    this.hud.hideVictoryScreen();
+    this.level01.stateFlags.levelCompleted = false;
+    void this.hud.fadeScreenIn(0);
+    this.inputManager.setGameplayMouseLookEnabled(true);
+    if (!this.hud.isTouchDevice()) this.inputManager.requestPointerLock();
     if (this.gameOverSpot) this.gameOverSpot.intensity = 0;
     this.player.lives = 3;
     this.player.health = this.player.maxHealth;
@@ -816,6 +1028,144 @@ export class Game {
     document.getElementById('game-over-screen')?.classList.add('hidden');
     this.cameraController.setTarget(this.player.mesh);
     this.cameraController.snapBehindTarget(false);
+  }
+
+  /** Opens a keyboard and mouse accessible exit choice at the volcanic bridge. */
+  public startLevelExitPrompt(): void {
+    if (this.exitBridgePromptActive || this.exitCinematicActive || this.gameOverActive || this.level01.stateFlags.levelCompleted) return;
+    const modal = document.getElementById('exit-bridge-confirm');
+    if (!modal) return;
+    this.exitBridgePromptActive = true;
+    this.player.isControlsLocked = this.player.isMovementLocked = true;
+    this.inputManager.setGameplayMouseLookEnabled(false);
+    this.player.velocity.set(0, 0, 0);
+    this.player.animationController.playState('Idle', 0.16);
+    this.inputManager.resetInputs();
+    this.inputManager.exitPointerLock();
+    modal.classList.remove('hidden');
+    document.getElementById('btn-exit-bridge-no')?.focus();
+    const onKey = (event: KeyboardEvent) => {
+      if (!this.exitBridgePromptActive) return;
+      if (event.key === 'Escape' || event.key.toLowerCase() === 'n') {
+        event.preventDefault(); event.stopPropagation(); this.resolveExitBridgePrompt(false);
+      } else if (event.key === 'Enter' || event.key.toLowerCase() === 'y') {
+        event.preventDefault(); event.stopPropagation(); this.resolveExitBridgePrompt(true);
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    modal.addEventListener('click', (event) => { if (event.target === modal) this.resolveExitBridgePrompt(false); }, { once: true });
+    (this as any).exitPromptKeyHandler = onKey;
+  }
+
+  private resolveExitBridgePrompt(confirmed: boolean): void {
+    if (!this.exitBridgePromptActive) return;
+    this.exitBridgePromptActive = false;
+    const modal = document.getElementById('exit-bridge-confirm');
+    const keyHandler = (this as any).exitPromptKeyHandler as ((event: KeyboardEvent) => void) | undefined;
+    if (keyHandler) document.removeEventListener('keydown', keyHandler);
+    delete (this as any).exitPromptKeyHandler;
+    modal?.classList.add('hidden');
+    if (confirmed) void this.playLevelExitSequence();
+    else {
+      this.player.isControlsLocked = this.player.isMovementLocked = false;
+      this.inputManager.setGameplayMouseLookEnabled(true);
+      if (!this.hud.isTouchDevice()) this.inputManager.requestPointerLock();
+      this.player.forceIdle();
+    }
+  }
+
+  private async playLevelExitSequence(): Promise<void> {
+    if (this.exitCinematicActive || this.gameOverActive) return;
+    this.exitCinematicActive = true;
+    document.exitPointerLock?.();
+    this.player.isControlsLocked = this.player.isMovementLocked = true;
+    this.player.velocity.set(0, 0, 0);
+    this.player.animationController.playState('Run', 0.2);
+    const from = this.player.mesh.position.clone();
+    const to = new THREE.Vector3(77, -7.45, -112);
+    this.cameraController.setTarget(this.player.mesh);
+    const direction = to.clone().sub(from).setY(0).normalize();
+    const sideView = new THREE.Vector3(direction.z, 0, -direction.x);
+    const heading = Math.atan2(direction.x, direction.z);
+    this.player.mesh.rotation.y = heading;
+    const midpoint = from.clone().add(to).multiplyScalar(0.5);
+    // A fixed side camera keeps Wukong on screen moving left to right through
+    // the portal; following him would keep the character centered in frame.
+    this.sceneManager.camera.position.copy(midpoint).addScaledVector(sideView, -26).add(new THREE.Vector3(0, 7, 0));
+    this.sceneManager.camera.lookAt(midpoint.clone().add(new THREE.Vector3(0, 1.1, 0)));
+    const startedAt = performance.now();
+    const duration = 3200;
+    await new Promise<void>((resolve) => {
+      const step = (now: number) => {
+        const t = Math.min(1, (now - startedAt) / duration);
+        const eased = t * t * (3 - 2 * t);
+        this.player.mesh.position.set(THREE.MathUtils.lerp(from.x, to.x, eased), THREE.MathUtils.lerp(from.y, to.y, eased), THREE.MathUtils.lerp(from.z, to.z, eased));
+        if (t < 1) requestAnimationFrame(step); else resolve();
+      };
+      requestAnimationFrame(step);
+    });
+    await this.hud.fadeScreenOut(400);
+    this.level01.stateFlags.levelCompleted = true;
+    this.player.isControlsLocked = this.player.isMovementLocked = true;
+    this.isPaused = true;
+    this.player.forceIdle();
+    const snapshot = this.createCurrentSaveData();
+    if (snapshot) {
+      this.registerCampaignLevelCompletion('nivel-1', getSaveProgress(snapshot).levelPercent);
+      // Consolidate completion with the pending narrative state before showing
+      // the cinematic. A crash mid-story therefore leaves it pending in this slot.
+      this.saveGameNow(false);
+      await this.runLevel1ToLevel2Story('progress', async () => {
+        const progressSnapshot = this.createCurrentSaveData() ?? snapshot;
+        await this.hud.fadeScreenIn(350);
+        await this.mainMenu.presentLevelProgress(progressSnapshot, this.activeSaveSlot, (slotId) => {
+          if (slotId !== this.activeSaveSlot) return false;
+          this.saveGameNow(false, slotId);
+          return !!getSaveSlots()[slotId];
+        }, 'level-select');
+        this.inputManager.resetInputs();
+        this.hud.hideVictoryScreen();
+        await this.mainMenu.returnToMainMenu();
+        this.isPaused = false;
+        this.mainMenu.showLevelSelector(true);
+      });
+    } else {
+      await this.hud.fadeScreenIn(350);
+      this.player.isControlsLocked = this.player.isMovementLocked = false;
+    }
+    this.exitCinematicActive = false;
+  }
+
+  /** Single gate for the level 1 → 2 story. The first caller owns the route;
+   * duplicate requests join its promise and cannot run a second destination. */
+  private runLevel1ToLevel2Story(
+    destination: 'progress' | 'level2',
+    continueToDestination: () => Promise<void>,
+  ): Promise<void> {
+    if (this.level1ToLevel2StoryFlow) return this.level1ToLevel2StoryFlow;
+    const flow = (async () => {
+      const shouldShow = !this.level1ToLevel2StorySeen &&
+        (destination === 'level2' || this.level01?.stateFlags.levelCompleted === true);
+      if (shouldShow) {
+        try {
+          await this.mainMenu.playLevel1ToLevel2Story();
+          // Persist only after the final page or explicit skip has completed.
+          this.level1ToLevel2StorySeen = true;
+          this.saveGameNow(false);
+        } catch (error) {
+          // Keep it pending if playback is interrupted; the requested route can
+          // still continue, and the next valid request may retry the sequence.
+          console.error('[Story] Level 1 → 2 cinematic did not finish:', error);
+        }
+      }
+      await continueToDestination();
+    })();
+    this.level1ToLevel2StoryFlow = flow;
+    void flow.then(
+      () => { if (this.level1ToLevel2StoryFlow === flow) this.level1ToLevel2StoryFlow = null; },
+      () => { if (this.level1ToLevel2StoryFlow === flow) this.level1ToLevel2StoryFlow = null; },
+    );
+    return flow;
   }
 
   private abandonAfterGameOver(): void {
@@ -849,6 +1199,7 @@ export class Game {
     this.isPaused = nextState;
 
     if (this.isPaused) {
+      this.inputManager.setGameplayMouseLookEnabled(false);
       this.cancelStaffCharge();
       this.inputManager.resetInputs();
       this.showPausePanel('home');
@@ -857,6 +1208,7 @@ export class Game {
         document.exitPointerLock();
       }
     } else {
+      this.inputManager.setGameplayMouseLookEnabled(true);
       this.inputManager.resetInputs();
       this.hud.showPauseMenu(false);
       if (!this.hud.isTouchDevice()) {
@@ -869,6 +1221,7 @@ export class Game {
     const screen = document.getElementById('pause-screen');
     if (!screen) return;
     screen.dataset.activePanel = panel;
+    document.querySelector("#pause-screen .pause-footer")?.classList.toggle("hidden", panel === "equipment");
     const contents: Record<typeof panel, string> = {
       home: 'pause-tab-content-home',
       options: 'pause-tab-content-pause',
@@ -935,7 +1288,7 @@ export class Game {
       this.hud.showPauseMenu(false);
       this.hud.hideBossHealth();
       await this.mainMenu.returnToMainMenu();
-      if (destination === 'level-select') this.mainMenu.showLevelSelector();
+      if (destination === 'level-select') this.mainMenu.showLevelSelector(true);
     } catch (error) {
       console.error('[Game] Could not open the pause progress route.', error);
       this.hud.showPauseMenu(true);
@@ -968,6 +1321,9 @@ export class Game {
   private loop(currentTime: number): void {
     this.loopFrameScheduled = false;
     if (this.diagnostics.isContextLost) return;
+    let gameplayRendered = false;
+    let gameplayUpdateFailed = false;
+    try {
     // Limit movement and collision updates after a slow mobile frame; a 100 ms
     // step moves Wukong almost a meter at sprint speed and looks like teleporting.
     const elapsed = Math.max(0, (currentTime - this.lastFrameTime) / 1000);
@@ -998,14 +1354,32 @@ export class Game {
     }
 
     if (!this.isPaused && !document.hidden) {
-      this.update(delta, animationDelta, elapsed);
+      try {
+        this.update(delta, animationDelta, elapsed);
+        this.loopFailureReported = false;
+      } catch (error) {
+        gameplayUpdateFailed = true;
+        if (!this.loopFailureReported) {
+          console.error('[Game] Gameplay update failed; keeping the render loop alive.', error);
+          this.loopFailureReported = true;
+        }
+      }
     }
     // HTML video owns the Loading, Intro, MenuIdle and StartingGame screens.
     // Redrawing an empty/covered WebGL scene at 60 Hz competes with video
     // decoding on phones; render continuously only after gameplay begins.
     const saveSlotMenuOpen = !document.getElementById('save-slot-screen')?.classList.contains('hidden');
     if (this.menuState === 'Playing' && !document.hidden && !saveSlotMenuOpen) {
-      this.sceneManager.render();
+      try {
+        this.sceneManager.render();
+        gameplayRendered = true;
+        this.confirmGameplayFrame();
+      } catch (error) {
+        if (!this.loopFailureReported) {
+          console.error('[Game] Gameplay render failed; retrying on the next frame.', error);
+          this.loopFailureReported = true;
+        }
+      }
     }
 
     // Calculate FPS
@@ -1016,13 +1390,67 @@ export class Game {
       this.lastFpsCalcTime = currentTime;
     }
 
-    this.scheduleLoopFrame();
+    } catch (error) {
+      if (!this.loopFailureReported) {
+        console.error('[Game] Frame processing failed; recovering on the next frame.', error);
+        this.loopFailureReported = true;
+      }
+    } finally {
+      // A world-update error must not hide a valid scene behind a permanent
+      // black canvas. Attempt a render independently, then always queue RAF.
+      const saveSlotMenuOpen = !document.getElementById('save-slot-screen')?.classList.contains('hidden');
+      if (!gameplayRendered && this.menuState === 'Playing' && !document.hidden && !saveSlotMenuOpen) {
+        try {
+          this.sceneManager.render();
+          this.confirmGameplayFrame();
+          if (!gameplayUpdateFailed) this.loopFailureReported = false;
+        } catch (error) {
+          if (!this.loopFailureReported) {
+            console.error('[Game] Gameplay recovery render failed.', error);
+            this.loopFailureReported = true;
+          }
+        }
+      }
+      this.scheduleLoopFrame();
+    }
   }
 
   private scheduleLoopFrame(): void {
     if (this.loopFrameScheduled || this.diagnostics.isContextLost) return;
     this.loopFrameScheduled = true;
     requestAnimationFrame((time) => this.loop(time));
+  }
+
+  /** Keep the loading veil up until WebGL submits a frame with scene geometry. */
+  private waitForFirstGameplayFrame(): Promise<void> {
+    const renderer = this.sceneManager.renderer;
+    // renderer.info keeps the previous render's counters until another call to
+    // renderer.render(). Those counters may belong to the menu or an earlier
+    // session, so never use them as proof that this Continue handoff rendered.
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const timeout = window.setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        this.firstGameplayFrameWaiter = null;
+        reject(new Error('No gameplay draw calls were submitted within 15 seconds.'));
+      }, 15_000);
+      this.firstGameplayFrameWaiter = () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timeout);
+        this.firstGameplayFrameWaiter = null;
+        console.info('[StartupPerf] First playable scene frame submitted', {
+          drawCalls: renderer.info.render.calls,
+          triangles: renderer.info.render.triangles,
+        });
+        resolve();
+      };
+    });
+  }
+
+  private confirmGameplayFrame(): void {
+    if (this.sceneManager.renderer.info.render.calls > 0) this.firstGameplayFrameWaiter?.();
   }
 
   /**
@@ -1033,23 +1461,55 @@ export class Game {
   private updateAdaptiveResolution(elapsed: number): void {
     if (this.menuState !== 'Playing' || elapsed <= 0) return;
     const frameMs = Math.min(250, elapsed * 1000);
-    this.frameTimeAverageMs += (frameMs - this.frameTimeAverageMs) * 0.14;
+    const mobileDevice = isMobileDevice();
+    // React to missed mobile frame budgets sooner so dynamic resolution and
+    // distance LOD engage before several visible hitching seconds accumulate.
+    this.frameTimeAverageMs += (frameMs - this.frameTimeAverageMs) * (mobileDevice ? 0.24 : 0.14);
     this.performanceSampleElapsed += elapsed;
     this.performanceAdjustCooldown = Math.max(0, this.performanceAdjustCooldown - elapsed);
     if (this.performanceSampleElapsed < 0.5 || this.performanceAdjustCooldown > 0) return;
     this.performanceSampleElapsed = 0;
 
     const lowPowerDevice = isLowPowerDevice();
-    const mobileDevice = isMobileDevice();
-    // Avoid the severe blur caused by dropping mobile backing resolution to
-    // 58%. A slightly reduced render scale is preferable to a visibly
-    // pixelated frame; the desktop floor remains more permissive.
-    // With the corrected pixel-ratio mapping, a 0.76 scale still renders at
-    // roughly 1.14x on common high-DPR phones (and ~0.95x on low-power phones),
-    // while giving the GPU a meaningful recovery path instead of a fake knob.
-    const minRenderScale = mobileDevice ? 0.76 : (lowPowerDevice ? 0.72 : 0.78);
-    if (this.frameTimeAverageMs > 17 && this.renderScale > minRenderScale) {
-      this.renderScale = Math.max(minRenderScale, this.renderScale - 0.12);
+    // Keep gameplay close to the 16.7 ms frame budget. Resolution scaling can
+    // help fill rate, but it cannot relieve vegetation draw calls on an
+    // integrated GPU. Engage distant-vegetation LOD before the frame average
+    // has spent seconds in the visibly-stuttery 20+ ms range.
+    const slowFrameThresholdMs = mobileDevice ? 18 : 19.5;
+    if (this.frameTimeAverageMs > slowFrameThresholdMs) {
+      this.sustainedSlowFrameSeconds += 0.5;
+      this.sustainedFastFrameSeconds = 0;
+      if (!this.adaptiveGrassReduced && this.sustainedSlowFrameSeconds >= 1) {
+        this.adaptiveGrassReduced = true;
+        // On a sustained frame-budget miss, shrink the visible vegetation radius
+        // as well as its LOD. The terrain texture continues to cover the
+        // distance, while near-player plants retain their authored detail.
+        this.level01?.setGrassQuality(Math.min(this.renderQuality, 0.4));
+      }
+      if (!this.adaptiveShadowsDisabled && this.sustainedSlowFrameSeconds >= 1) {
+        this.adaptiveShadowsDisabled = true;
+        this.sceneManager.setDynamicShadowsEnabled(false);
+      }
+    } else if (this.frameTimeAverageMs < 15.5) {
+      this.sustainedFastFrameSeconds += 0.5;
+      this.sustainedSlowFrameSeconds = 0;
+      if (this.adaptiveGrassReduced && this.sustainedFastFrameSeconds >= 8) {
+        this.adaptiveGrassReduced = false;
+        this.level01?.setGrassQuality(this.renderQuality);
+      }
+      if (this.adaptiveShadowsDisabled && this.sustainedFastFrameSeconds >= 8) {
+        this.adaptiveShadowsDisabled = false;
+        this.sceneManager.setDynamicShadowsEnabled(true);
+      }
+    } else {
+      this.sustainedSlowFrameSeconds = 0;
+      this.sustainedFastFrameSeconds = 0;
+    }
+    // Only the 3D canvas is scaled; touch controls and HUD keep native CSS
+    // resolution. Allow a deeper mobile fallback for sustained GPU pressure.
+    const minRenderScale = mobileDevice ? 0.6 : (lowPowerDevice ? 0.6 : 0.65);
+    if (this.frameTimeAverageMs > (mobileDevice ? 16.9 : 17) && this.renderScale > minRenderScale) {
+      this.renderScale = Math.max(minRenderScale, this.renderScale - (mobileDevice ? 0.16 : 0.12));
       this.fastFrameSeconds = 0;
       this.performanceAdjustCooldown = mobileDevice ? 0.75 : 0.9;
       this.applyRenderResolution();
@@ -1097,14 +1557,14 @@ export class Game {
         this.player.getSprintCameraIntensity(),
         !specialCameraActive,
       );
-      this.cameraController.update(delta, this.inputManager);
+      if (!this.exitCinematicActive) this.cameraController.update(delta, this.inputManager);
     }
     this.hud.updateStaminaAnchor(this.player.mesh, this.sceneManager.camera, this.sceneManager.renderer.domElement);
     this.updateStaffCharge();
 
     // Freeze world simulation while the defeat vignette is active; keep the
     // render/mixer/camera loop alive so Continue remains animated and responsive.
-    if (!this.gameOverActive) {
+    if (!this.gameOverActive && !this.exitBridgePromptActive && !this.exitCinematicActive) {
       this.spellSystem.update(delta, this.level01.levelColliders);
       this.level01.update(delta, this.player.mesh.position, Math.min(0.5, Math.max(0, realElapsed)));
     }
@@ -1167,6 +1627,7 @@ export class Game {
       this.player.endStaffCharge();
       this.player.setStaffCharge(0);
       this.player.stopAttackAura();
+      this.player.attachStaffToBack();
     }
     this.hud?.setStaffCharge(false, 0);
   }
@@ -1177,6 +1638,7 @@ export class Game {
   }
 
   public isGameOver(): boolean { return this.gameOverActive; }
+  public isExitPromptActive(): boolean { return this.exitBridgePromptActive || this.exitCinematicActive; }
 
   public saveGame(showNotification = true): void {
     // Progress events call saveGame(false) from pickups/mechanisms. Coalesce
@@ -1250,8 +1712,15 @@ export class Game {
       checkpointId: this.checkpointManager.getCurrentCheckpointId(),
       collectedKeys: this.level01.collectedKeys,
       totalKeysCount: this.level01.totalKeysCount,
+      progressionKeyIds: [...new Set([
+        ...this.progressionKeyIds,
+        ...LEVEL_PROGRESS_KEY_IDS.filter((keyId) => this.level01.collectedKeys[keyId]).map((keyId) => `nivel-1:${keyId}`),
+      ])],
+      completedLevelIds: [...this.completedLevelIds],
+      pendingLevelUnlocks: [...this.pendingLevelUnlocks],
       curiosityHatchOpen: this.level01.isLavaVaultOpen,
       curiosityChestOpen: this.level01.curiosityChestOpen,
+      curiosityCryptEntered: this.level01.isPlayerInsideCuriosityCrypt(),
       collectedLifePickupIds: this.level01.getCollectedLifePickupIds(),
       letterChallengeCompleted: this.level01.letterChallengeCompleted,
       manekiNekoCollected: this.level01.manekiNekoCollected,
@@ -1261,7 +1730,8 @@ export class Game {
         bossCinematicPlayed: this.level01.stateFlags.bossCinematicPlayed,
         bossDefeated: this.level01.stateFlags.bossDefeated,
         introKeysCelebrated: this.level01.stateFlags.introKeysCelebrated,
-        availableKeysCelebrated: this.level01.stateFlags.availableKeysCelebrated
+        availableKeysCelebrated: this.level01.stateFlags.availableKeysCelebrated,
+        level1_to_level2_story_seen: this.level1ToLevel2StorySeen
       },
       playTimeSeconds: Math.floor(this.playTimeBaseSeconds + this.sessionPlayTimeSeconds),
       timestamp: Date.now()
@@ -1319,9 +1789,22 @@ export class Game {
         delete migratedKeys.key7_qi_celestial;
         this.level01.restoreCollectedKeys(migratedKeys);
       }
+      this.progressionKeyIds = new Set(Array.isArray(data.progressionKeyIds)
+        ? data.progressionKeyIds.filter((keyId): keyId is string => typeof keyId === 'string')
+        : []);
+      for (const keyId of LEVEL_PROGRESS_KEY_IDS) if (this.level01.collectedKeys[keyId]) this.progressionKeyIds.add(`nivel-1:${keyId}`);
+      this.completedLevelIds = new Set(Array.isArray(data.completedLevelIds)
+        ? data.completedLevelIds.filter((levelId): levelId is string =>
+          typeof levelId === 'string' && CAMPAIGN_CARDS.some((card) => card.saveId === levelId)
+        )
+        : []);
+      this.pendingLevelUnlocks = new Set(Array.isArray(data.pendingLevelUnlocks)
+        ? data.pendingLevelUnlocks.filter((level): level is number => Number.isInteger(level) && level > 1 && level <= CAMPAIGN_LEVEL_COUNT)
+        : []);
       if (data.stateFlags && typeof data.stateFlags === 'object') {
         Object.assign(this.level01.stateFlags, data.stateFlags);
       }
+      this.level1ToLevel2StorySeen = data.stateFlags?.level1_to_level2_story_seen === true;
       this.level01.restoreLetterChallengeCompleted(data.letterChallengeCompleted === true);
       this.level01.restoreManekiNekoCollected(data.manekiNekoCollected === true);
       this.hud.setManekiNekoOwned(data.manekiNekoCollected === true);
@@ -1331,6 +1814,10 @@ export class Game {
         data.curiosityChestOpen === true,
         data.version === 1 && (Number(data.totalKeysCount) || 0) >= 3
       );
+      // Older saves did not persist the room flag. Infer it from the authored
+      // crypt floor location so Continue does not leave the camera below the
+      // outdoor terrain, which looks like a black, frozen gameplay screen.
+      this.level01.restoreCryptPresence(data.curiosityCryptEntered);
       // Older saves only recorded that the intro cinematic had played. Allow
       // that encounter to be attempted again unless its victory was saved.
       this.level01.stateFlags.bossDefeated = data.stateFlags?.bossDefeated === true;
@@ -1354,5 +1841,35 @@ export class Game {
       this.subtitleSystem.show('Guardado', 'No se pudo cargar la partida guardada.');
       return false;
     }
+  }
+
+  /** Record a campaign key once and announce a newly crossed level threshold. */
+  public registerProgressionKey(levelId: string, keyId: string): void {
+    const previousUnlocked = highestUnlockedLevel(this.progressionKeyIds.size);
+    this.progressionKeyIds.add(`${levelId}:${keyId}`);
+    const unlocked = highestUnlockedLevel(this.progressionKeyIds.size);
+    if (unlocked > previousUnlocked) {
+      this.pendingLevelUnlocks.add(unlocked);
+      this.mainMenu.showLevelUnlocked(unlocked, this.progressionKeyIds.size);
+      this.saveGameNow(false);
+    }
+  }
+
+  public consumeLevelUnlockAnimation(level: number): boolean {
+    if (!this.pendingLevelUnlocks.delete(level)) return false;
+    this.saveGameNow(false);
+    return true;
+  }
+
+  public getCampaignKeyCount(): number { return this.progressionKeyIds.size; }
+  public getHighestUnlockedCampaignLevel(): number { return highestUnlockedLevel(this.progressionKeyIds.size); }
+
+  /** Only a fully completed level counts toward the all-levels secret reward. */
+  public registerCampaignLevelCompletion(levelId: string, completionPercent: number): void {
+    const campaignLevel = CAMPAIGN_CARDS.find((card) => card.saveId === levelId);
+    if (completionPercent < 100 || !campaignLevel?.implemented || this.completedLevelIds.has(levelId)) return;
+    this.completedLevelIds.add(levelId);
+    this.saveGameNow(false);
+    if (isCampaignRewardComplete([...this.completedLevelIds])) this.mainMenu.showCampaignRewardUnlocked();
   }
 }

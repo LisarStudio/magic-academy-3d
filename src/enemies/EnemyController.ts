@@ -1,5 +1,119 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+
+type GroundColliderEntry = { mesh: THREE.Mesh; bounds: THREE.Box3; worldMatrix: THREE.Matrix4 };
+const groundColliderCache = new WeakMap<THREE.Object3D[], { roots: THREE.Object3D[]; meshes: GroundColliderEntry[] }>();
+const groundRaycastCandidates: THREE.Object3D[] = [];
+const groundRayBounds = new THREE.Box3();
+const groundRayEnd = new THREE.Vector3();
+
+/** Merge the static crab shell by material. The authored crab.glb has no
+ * skin, morph targets, or animations; EnemyController animates its root. */
+function batchStaticCrabMeshes(root: THREE.Object3D): { before: number; after: number } {
+  root.updateMatrixWorld(true);
+  const rootInverse = root.matrixWorld.clone().invert();
+  const batches = new Map<string, { material: THREE.Material; castShadow: boolean; receiveShadow: boolean; renderOrder: number; geometries: THREE.BufferGeometry[] }>();
+  const sourceMeshes: THREE.Mesh[] = [];
+
+  root.traverse((object) => {
+    const mesh = object as THREE.Mesh;
+    if (!mesh.isMesh || (mesh as THREE.SkinnedMesh).isSkinnedMesh || mesh.geometry.morphAttributes.position?.length
+      || mesh.morphTargetInfluences?.length || mesh.children.length > 0 || !mesh.geometry.index || !mesh.visible) return;
+    const geometry = mesh.geometry;
+    const indexAttribute = geometry.index;
+    if (!indexAttribute) return;
+    const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+    const ranges = geometry.groups.length
+      ? geometry.groups
+      : [{ start: 0, count: indexAttribute.count, materialIndex: 0 }];
+    const relativeMatrix = rootInverse.clone().multiply(mesh.matrixWorld);
+    let added = false;
+    for (const range of ranges) {
+      const material = materials[range.materialIndex ?? 0];
+      if (!material || range.count < 3 || range.start + range.count > indexAttribute.count) continue;
+      const part = new THREE.BufferGeometry();
+      for (const [name, attribute] of Object.entries(geometry.attributes)) part.setAttribute(name, attribute);
+      part.setIndex(Array.from(indexAttribute.array.slice(range.start, range.start + range.count)));
+      part.applyMatrix4(relativeMatrix);
+      const key = `${material.uuid}|${mesh.castShadow ? 1 : 0}|${mesh.receiveShadow ? 1 : 0}|${mesh.renderOrder}`;
+      let batch = batches.get(key);
+      if (!batch) {
+        batch = { material, castShadow: mesh.castShadow, receiveShadow: mesh.receiveShadow, renderOrder: mesh.renderOrder, geometries: [] };
+        batches.set(key, batch);
+      }
+      batch.geometries.push(part);
+      added = true;
+    }
+    if (added) sourceMeshes.push(mesh);
+  });
+
+  if (sourceMeshes.length < 2 || batches.size >= sourceMeshes.length) {
+    for (const batch of batches.values()) batch.geometries.forEach((geometry) => geometry.dispose());
+    return { before: sourceMeshes.length, after: sourceMeshes.length };
+  }
+
+  const merged: THREE.Mesh[] = [];
+  try {
+    for (const [index, batch] of [...batches.values()].entries()) {
+      const geometry = mergeGeometries(batch.geometries, false);
+      if (!geometry) throw new Error(`Could not merge static crab material batch ${index}.`);
+      geometry.computeBoundingBox();
+      geometry.computeBoundingSphere();
+      const mesh = new THREE.Mesh(geometry, batch.material);
+      mesh.name = `crab_static_material_batch_${index + 1}`;
+      mesh.castShadow = batch.castShadow;
+      mesh.receiveShadow = batch.receiveShadow;
+      mesh.renderOrder = batch.renderOrder;
+      mesh.frustumCulled = true;
+      merged.push(mesh);
+    }
+  } catch (error) {
+    merged.forEach((mesh) => mesh.geometry.dispose());
+    for (const batch of batches.values()) batch.geometries.forEach((geometry) => geometry.dispose());
+    console.warn('[Performance] Crab material batching failed; keeping authored meshes.', error);
+    return { before: sourceMeshes.length, after: sourceMeshes.length };
+  }
+
+  for (const mesh of sourceMeshes) mesh.removeFromParent();
+  merged.forEach((mesh) => root.add(mesh));
+  for (const batch of batches.values()) batch.geometries.forEach((geometry) => geometry.dispose());
+  return { before: sourceMeshes.length, after: merged.length };
+}
+
+function intersectGroundColliders(raycaster: THREE.Raycaster, roots: THREE.Object3D[]): THREE.Intersection[] {
+  let cache = groundColliderCache.get(roots);
+  if (!cache || cache.roots.length !== roots.length || cache.roots.some((root, index) => root !== roots[index])) {
+    const meshes: GroundColliderEntry[] = [];
+    for (const root of roots) root.traverse((object) => {
+      const mesh = object as THREE.Mesh;
+      if (!mesh.isMesh || !mesh.geometry) return;
+      if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
+      if (!mesh.geometry.boundingBox) return;
+      mesh.updateWorldMatrix(true, false);
+      meshes.push({
+        mesh,
+        bounds: mesh.geometry.boundingBox.clone().applyMatrix4(mesh.matrixWorld),
+        worldMatrix: mesh.matrixWorld.clone(),
+      });
+    });
+    cache = { roots: [...roots], meshes };
+    groundColliderCache.set(roots, cache);
+  }
+
+  const far = Number.isFinite(raycaster.far) ? raycaster.far : 10_000;
+  groundRayEnd.copy(raycaster.ray.direction).multiplyScalar(far).add(raycaster.ray.origin);
+  groundRayBounds.makeEmpty().expandByPoint(raycaster.ray.origin).expandByPoint(groundRayEnd);
+  groundRaycastCandidates.length = 0;
+  for (const entry of cache.meshes) {
+    if (!entry.worldMatrix.equals(entry.mesh.matrixWorld)) {
+      entry.worldMatrix.copy(entry.mesh.matrixWorld);
+      entry.bounds.copy(entry.mesh.geometry.boundingBox!).applyMatrix4(entry.mesh.matrixWorld);
+    }
+    if (entry.bounds.intersectsBox(groundRayBounds)) groundRaycastCandidates.push(entry.mesh);
+  }
+  return raycaster.intersectObjects(groundRaycastCandidates, false);
+}
 
 // ALIVE → PATROL/CHASE/ATTACK → FLIPPED/STUNNED → DYING → DEAD
 // STUNNED and FLIPPED both accept damage (not immune).
@@ -309,6 +423,11 @@ export class EnemyController {
             child.receiveShadow = true;
           }
         });
+
+        const drawCalls = batchStaticCrabMeshes(model);
+        if (drawCalls.before > drawCalls.after) {
+          console.info(`[Performance] Batched static crab meshes by material: ${drawCalls.before} → ${drawCalls.after} draw calls per crab.`);
+        }
 
         this.masterTemplate = model;
         console.log('[EnemyController] ✅ Master crab.glb template cached successfully');
@@ -1304,7 +1423,7 @@ export class EnemyController {
       EnemyController.TEMP_ORIGIN.set(this.mesh.position.x, this.mesh.position.y + 1.2, this.mesh.position.z);
       this.groundRaycaster.set(EnemyController.TEMP_ORIGIN, EnemyController.TEMP_DOWN);
       this.groundRaycaster.far = 4.0;
-      const rawHits = this.groundRaycaster.intersectObjects(groundCandidates, true);
+      const rawHits = intersectGroundColliders(this.groundRaycaster, groundCandidates);
       for (const hit of rawHits) {
         if (isSelfChild(hit.object)) continue;
         if (!hit.face) continue;

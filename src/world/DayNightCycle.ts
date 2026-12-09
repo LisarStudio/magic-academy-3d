@@ -11,6 +11,8 @@ export interface DayNightConfig {
   /** Existing environment fills, modulated with the same day/night clock. */
   hemisphereLight?: THREE.HemisphereLight;
   rimLight?: THREE.DirectionalLight;
+  /** Player root used to position the invisible warm night fill. */
+  playerRoot?: THREE.Object3D;
 }
 
 /** One game-clock source for sky, world lighting, stars and registered lanterns. */
@@ -31,6 +33,8 @@ export class DayNightCycle {
   public lanternIntensity = 1;
   public readonly sunMesh: THREE.Mesh<THREE.SphereGeometry, THREE.MeshBasicMaterial>;
   public readonly sunLight: THREE.PointLight;
+  /** Warm, non-rendering fill light that follows the player only at night. */
+  public readonly playerNightLight: THREE.PointLight;
 
   private readonly nightLights = new Map<THREE.PointLight | THREE.SpotLight, number>();
   private readonly nightEmissiveMaterials = new Map<THREE.MeshStandardMaterial, number>();
@@ -51,6 +55,7 @@ export class DayNightCycle {
   private readonly moonLight?: THREE.DirectionalLight;
   private readonly hemisphereLight?: THREE.HemisphereLight;
   private readonly rimLight?: THREE.DirectionalLight;
+  private readonly playerRoot?: THREE.Object3D;
   private readonly scene: THREE.Scene;
   private readonly dirLight: THREE.DirectionalLight;
   private readonly ambientLight: THREE.AmbientLight;
@@ -63,6 +68,7 @@ export class DayNightCycle {
     this.moonLight = config.moonLight;
     this.hemisphereLight = config.hemisphereLight;
     this.rimLight = config.rimLight;
+    this.playerRoot = config.playerRoot;
     this.cycleDuration = (config.realSecondsPerGameHour ?? (config.cycleDuration ?? 72 * 60) / 24) * 24;
     this.initialHour = ((config.initialHour ?? 21) % 24 + 24) % 24;
     this.hour = this.initialHour;
@@ -79,6 +85,14 @@ export class DayNightCycle {
     this.sunLight.visible = false;
     this.sunMesh.add(this.sunLight);
     scene.add(this.sunMesh);
+
+    // A point light has no visible source geometry, so it warms Wukong's
+    // textures without drawing a flame, sprite or flare into the camera.
+    // Keep it shadowless and local to avoid adding a shadow-map pass.
+    this.playerNightLight = new THREE.PointLight(0xffad58, 0, 4.6, 2);
+    this.playerNightLight.name = 'wukong_warm_night_follow_light';
+    this.playerNightLight.castShadow = false;
+    scene.add(this.playerNightLight);
   }
 
   public registerNightLight(light: THREE.PointLight | THREE.SpotLight): void {
@@ -170,6 +184,21 @@ export class DayNightCycle {
     for (const [light, baseIntensity] of this.nightLights) light.intensity = baseIntensity * this.lanternIntensity;
     for (const [material, baseIntensity] of this.nightEmissiveMaterials) material.emissiveIntensity = baseIntensity * this.lanternIntensity;
     this.sunMesh.position.copy(cameraPosition).addScaledVector(this.sunDirection, 160);
+    if (this.playerRoot) {
+      // Place the light just behind and above the character, rotating only
+      // around world-up so airborne animation poses cannot tilt the light.
+      const yaw = this.playerRoot.rotation.y;
+      this.playerNightLight.position.set(
+        cameraPosition.x + Math.sin(yaw) * 0.55,
+        cameraPosition.y + 1.15,
+        cameraPosition.z - Math.cos(yaw) * 0.55
+      );
+      // Follow the same eased night/day blend used by the sky. The modest
+      // peak keeps the warm fill subtle and avoids washing out the textures.
+      this.playerNightLight.intensity = 0.82 * this.nightAmount;
+    } else {
+      this.playerNightLight.intensity = 0;
+    }
   }
 
   public static formatHour(hour: number): string {
