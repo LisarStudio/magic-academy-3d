@@ -34,6 +34,7 @@ import { TreeSnakeEnemy } from '../enemies/TreeSnakeEnemy';
 import { getKeyAsset, LEVEL_PROGRESS_KEY_IDS, loadKeyModel, preloadKeyModel } from '../collectibles/KeyAssetCatalog';
 import { TwinCatsChallenge } from './TwinCatsChallenge';
 import { projectDialogueFocus } from '../ui/CinematicDialogueUI';
+import { isPositionInsideCryptSaveBounds } from './CryptSaveRestore';
 
 const keyHaloGeometry = new THREE.TorusGeometry(0.27, 0.012, 6, 24);
 const keySparkGeometry = new THREE.OctahedronGeometry(0.026, 0);
@@ -341,16 +342,25 @@ export class LevelToyStory {
 
   /** Keep the player ground resolver on the crypt floor during transitions. */
   public isPlayerInsideCuriosityCrypt(): boolean {
-    return this.isInsideCuriosityCrypt || this.curiosityCryptTransitioning;
+    return this.isInsideCuriosityCrypt && isPositionInsideCryptSaveBounds(
+      this.player.mesh.position,
+      this.curiosityCryptRoomEntry,
+      this.curiosityCryptFloorY,
+    );
   }
 
   /** Restore the saved room state before the first Continue frame is shown. */
   public restoreCryptPresence(savedInside?: boolean): void {
     const position = this.player.mesh.position;
-    const legacySaveLooksUnderground = position.y < -3 && position.y > -9 &&
-      Math.abs(position.x - this.curiosityCryptRoomEntry.x) < 19 &&
-      Math.abs(position.z - this.curiosityCryptRoomEntry.z) < 19;
-    this.isInsideCuriosityCrypt = savedInside ?? legacySaveLooksUnderground;
+    // A queued autosave can flush while leaving the crypt: the old save flag
+    // included `curiosityCryptTransitioning`, even after Wukong had been moved
+    // to the surface. Never hide the outdoor world around unrelated coordinates.
+    const positionIsInsideCrypt = isPositionInsideCryptSaveBounds(
+      position,
+      this.curiosityCryptRoomEntry,
+      this.curiosityCryptFloorY,
+    );
+    this.isInsideCuriosityCrypt = savedInside === false ? false : positionIsInsideCrypt;
     this.curiosityCryptTransitioning = false;
     this.isTeleportingToCrypt = false;
     if (this.worldTerrainMesh) this.worldTerrainMesh.visible = !this.isInsideCuriosityCrypt;
