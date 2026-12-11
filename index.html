@@ -10,9 +10,9 @@
     <link rel="preload" as="image" href="./assets/ui/hud-vida-imperial.png?v=0.0.37" fetchpriority="high" />
     <link rel="preload" as="image" href="./assets/ui/hud-baculo-vida.png?v=0.0.37" />
     <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
-    <script type="module" crossorigin src="/magic-academy-3d/assets/index-IUkYxJGn.js"></script>
-    <link rel="modulepreload" crossorigin href="/magic-academy-3d/assets/three-vendor-D7EsPvov.js">
-    <link rel="stylesheet" crossorigin href="/magic-academy-3d/assets/index-B2h7b-bm.css">
+    <script type="module" crossorigin src="/magic-academy-3d/assets/index-B2jcp4-D.js"></script>
+    <link rel="modulepreload" crossorigin href="/magic-academy-3d/assets/three-vendor-D7EsPvov-v0.0.138.js">
+    <link rel="stylesheet" crossorigin href="/magic-academy-3d/assets/index-C5vD6SA-.css">
   </head>
   <body>
     <div id="app">
@@ -22,6 +22,7 @@
 
       <!-- Las cinemáticas ya incluyen el templo y a Wukong. -->
       <div id="cinematic-backdrop" class="cinematic-backdrop" aria-hidden="true">
+        <video id="studio-intro-video" class="cinematic-video studio-intro-video is-visible" src="./assets/cinematics/lisar-studio-startup.mp4?v=0.0.138" autoplay muted playsinline preload="auto" fetchpriority="high"></video>
         <video id="intro-video" class="cinematic-video" muted playsinline preload="auto"></video>
         <video id="idle-video" class="cinematic-video" muted playsinline preload="none" loop></video>
         <video id="start-video" class="cinematic-video" muted playsinline preload="none"></video>
@@ -179,14 +180,10 @@
             <div class="letter-challenge-brand">
               <div class="letter-challenge-title">DESAFÍO DE SILVITO Y LOKI</div>
             </div>
-            <div class="letter-challenge-clock">
-              <strong id="letter-challenge-time">01:00</strong>
-            </div>
           </header>
           <div id="letter-challenge-slots" class="letter-challenge-slots" role="list" aria-label="Letras W U K O N G"></div>
           <footer class="letter-challenge-footer">
             <span id="letter-challenge-progress">0/6 recuperadas</span>
-            <span id="letter-challenge-next">Siguiente: W</span>
           </footer>
         </section>
 
@@ -360,7 +357,7 @@
 
         <!-- Pointer Lock / Start Screen -->
         <section id="start-screen" class="modal-screen start-screen-bg" aria-label="Menú principal de La leyenda de Wukong">
-          <div id="loading-panel" class="loading-panel" role="status" aria-live="polite">
+          <div id="loading-panel" class="loading-panel hidden" role="status" aria-live="polite">
             <div class="loading-mark">☁</div>
             <h1>Preparando la aventura</h1>
             <p id="loading-status">Cargando a Wukong y el templo…</p>
