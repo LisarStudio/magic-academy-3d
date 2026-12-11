@@ -1,8 +1,8 @@
 {
-  "version": "0.0.140",
-  "cacheVersion": "0.0.140+3600fca.dirty.pages-v0140-final-20261211",
+  "version": "0.0.141",
+  "cacheVersion": "0.0.141+3600fca.dirty.pages-v0141-animation-repair-final-20261211",
   "commit": "3600fcada7a3b97c56fb2014326e1f22a518c2bc",
-  "buildId": "pages-v0140-final-20261211",
-  "builtAtUTC": "2026-12-11T08:43:10.799Z",
+  "buildId": "pages-v0141-animation-repair-final-20261211",
+  "builtAtUTC": "2026-12-11T11:41:36.414Z",
   "dirtyWorkingTree": true
 }
