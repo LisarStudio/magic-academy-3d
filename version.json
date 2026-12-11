@@ -1,8 +1,8 @@
 {
-  "version": "0.0.144",
-  "cacheVersion": "0.0.144+3600fca.dirty.pages-v0144-fixed-light-shaders",
+  "version": "0.0.145",
+  "cacheVersion": "0.0.145+3600fca.dirty.pages-v0145-crypt-letters-animations",
   "commit": "3600fcada7a3b97c56fb2014326e1f22a518c2bc",
-  "buildId": "pages-v0144-fixed-light-shaders",
-  "builtAtUTC": "2026-12-11T18:37:33.772Z",
+  "buildId": "pages-v0145-crypt-letters-animations",
+  "builtAtUTC": "2026-12-11T20:13:47.789Z",
   "dirtyWorkingTree": true
 }
