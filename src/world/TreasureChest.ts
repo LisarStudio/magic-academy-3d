@@ -65,7 +65,11 @@ export class TreasureChest {
     // so we skip the guard here and allow the lid animation to play.
     audioManager.playChestOpen();
     this.lockMesh.visible = false;
-    this.lockLight.visible = showUnlockedGlow;
+    // Keep every chest light registered with Three.js. Removing a PointLight
+    // on the interaction frame changes the scene-wide light counts and makes
+    // WebGL rebuild shader variants for the whole level.
+    this.lockLight.visible = true;
+    this.lockLight.intensity = showUnlockedGlow ? 1.2 : 0;
     if (showUnlockedGlow) this.lockLight.color.setHex(0x3df3ff);
 
     // Smooth lid open animation — exactly 0.8 seconds
@@ -91,7 +95,8 @@ export class TreasureChest {
   public restoreOpen(showUnlockedGlow = true): void {
     this.isUnlocked = true;
     this.lockMesh.visible = false;
-    this.lockLight.visible = showUnlockedGlow;
+    this.lockLight.visible = true;
+    this.lockLight.intensity = showUnlockedGlow ? 1.2 : 0;
     if (showUnlockedGlow) this.lockLight.color.setHex(0x3df3ff);
     this.lidMesh.rotation.x = -Math.PI * 0.55;
   }

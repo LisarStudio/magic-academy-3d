@@ -8,7 +8,7 @@ import type { HUD } from '../ui/HUD';
 import { projectDialogueFocus } from '../ui/CinematicDialogueUI';
 
 const LETTERS = ['W', 'U', 'K', 'O', 'N', 'G'] as const;
-type MissionState = 'AVAILABLE' | 'DIALOGUE' | 'STARTING' | 'ACTIVE' | 'FAILED' | 'COMPLETED';
+type MissionState = 'AVAILABLE' | 'DIALOGUE' | 'ACTIVE' | 'COMPLETED';
 
 let letterGlowTexture: THREE.CanvasTexture | null = null;
 const letterGlowMaterial = new THREE.SpriteMaterial({
@@ -44,18 +44,19 @@ function getLetterGlowTexture(): THREE.CanvasTexture {
 }
 
 const LETTER_POSITIONS: ReadonlyArray<THREE.Vector2> = [
-  new THREE.Vector2(29, -73),
-  new THREE.Vector2(4, -74),
-  new THREE.Vector2(-24, -72),
-  new THREE.Vector2(-47, -55),
-  new THREE.Vector2(-41, -29),
-  new THREE.Vector2(-15, -19)
+  new THREE.Vector2(38, -92),  // Cabaña abandonada
+  new THREE.Vector2(6.2, -43),  // Borde transitable del templo, lejos del altar hundido
+  new THREE.Vector2(-38, -82),
+  new THREE.Vector2(-42, -47),
+  new THREE.Vector2(4, -72),
+  new THREE.Vector2(45, -22)
 ];
 
-/** Two original cats from NPC_Silvio.blend and their shared ordered-letter trial. */
+/** Two original cats from NPC_Silvio.blend and their free-roaming letter hunt. */
 export class TwinCatsChallenge {
   private readonly scene: THREE.Scene;
   private readonly getTerrainHeight: (x: number, z: number) => number;
+  private readonly getLetterSurfaceHeight: (x: number, z: number) => number;
   private readonly player: PlayerController;
   private readonly input: InputManager;
   private readonly hud: HUD;
@@ -71,11 +72,10 @@ export class TwinCatsChallenge {
   private letterAssetsReady = false;
   private preloading: Promise<void> | null = null;
   private state: MissionState = 'AVAILABLE';
-  private elapsed = 0;
+  private challengeAccepted = false;
   private collectedCount = 0;
-  private activeLetterIndex = -1;
+  private readonly collectedLetters = Array<boolean>(LETTERS.length).fill(false);
   private activeLetterAge = 0;
-  private hudEntryElapsed = 0;
   private savedCompleted = false;
   private rewardCollected = false;
   private rewardRoot: THREE.Group | null = null;
@@ -104,6 +104,7 @@ export class TwinCatsChallenge {
     scene: THREE.Scene,
     spawn: THREE.Vector3,
     getTerrainHeight: (x: number, z: number) => number,
+    getLetterSurfaceHeight: (x: number, z: number) => number,
     player: PlayerController,
     input: InputManager,
     hud: HUD,
@@ -115,6 +116,7 @@ export class TwinCatsChallenge {
   ) {
     this.scene = scene;
     this.getTerrainHeight = getTerrainHeight;
+    this.getLetterSurfaceHeight = getLetterSurfaceHeight;
     this.player = player;
     this.input = input;
     this.hud = hud;
@@ -310,6 +312,8 @@ export class TwinCatsChallenge {
       });
       }
       this.letterAssetsReady = true;
+      // Prepare the models ahead of time to avoid a hitch on acceptance, but
+      // keep every collectible hidden until the player accepts the cats' quest.
     })().catch((error) => {
       this.preloading = null;
       console.error('[TwinCats] Letter challenge assets failed to preload.', error);
@@ -360,14 +364,12 @@ export class TwinCatsChallenge {
     mesh.material = Array.isArray(mesh.material) ? mesh.material.map(keepIrisDark) : keepIrisDark(mesh.material);
   }
 
-  /** The supplied letters share a +Z readable face. Point that face toward
-   * the previous waypoint and keep the idle rotation small enough to remain legible. */
+  /** Face each collectible back toward Silvito. Letter orientation is only a
+   * readability choice; it must not imply an order in this free-roaming hunt. */
   private getLetterApproachYaw(index: number): number {
     const point = LETTER_POSITIONS[index];
     if (!point) return 0;
-    const previousX = index === 0 ? this.position.x : LETTER_POSITIONS[index - 1].x;
-    const previousZ = index === 0 ? this.position.z : LETTER_POSITIONS[index - 1].y;
-    return Math.atan2(previousX - point.x, previousZ - point.y);
+    return Math.atan2(this.position.x - point.x, this.position.z - point.y);
   }
 
   private showDialogue(): void {
@@ -378,7 +380,6 @@ export class TwinCatsChallenge {
       this.showShortDialogue(text);
       return;
     }
-    const retry = this.state === 'FAILED';
     // Warm the media cache while the player reads the choices; this does not
     // start playback. Declining the quest therefore never changes the music.
     void this.audio.prepareSilvioMissionMusic().catch((error: unknown) => {
@@ -387,12 +388,8 @@ export class TwinCatsChallenge {
     this.state = 'DIALOGUE';
     this.player.isControlsLocked = true;
     this.player.isMovementLocked = true;
-    const text = retry
-        ? '\u00a1Casi lo consigues! \u00bfQuieres intentarlo otra vez?'
-        : '\u00a1Wukong! Hemos escondido seis letras m\u00e1gicas por el reino. \u00a1Encu\u00e9ntralas en orden antes de que pasen 60 segundos! \u00bfAceptas?';
-    const choices = retry
-        ? [{ label: 'Reintentar', value: 'accept' as const }, { label: 'Salir', value: 'decline' as const }]
-        : [{ label: '\u00a1Acepto!', value: 'accept' as const }, { label: 'Ahora no', value: 'decline' as const }];
+    const text = '\u00a1Wukong! Hemos escondido seis letras m\u00e1gicas por el reino. Explora el valle, la caba\u00f1a abandonada y el templo central. Puedes encontrarlas en cualquier orden y sin l\u00edmite de tiempo. \u00bfAceptas?';
+    const choices = [{ label: '\u00a1Acepto!', value: 'accept' as const }, { label: 'Ahora no', value: 'decline' as const }];
 
     this.hud.showDialogueChoices('Silvito', text, choices, (choice) => {
       this.player.isControlsLocked = false;
@@ -403,13 +400,13 @@ export class TwinCatsChallenge {
       if (choice === 'accept' && !this.savedCompleted) {
         if (!this.letterAssetsReady) {
           this.hud.showInteractionPrompt('Preparando el desafío…');
-          this.state = retry ? 'FAILED' : 'AVAILABLE';
+          this.state = 'AVAILABLE';
           void this.preloadLetters().then(() => this.showDialogue()).catch(() => {});
           return;
         }
         this.beginChallenge();
       } else {
-        this.state = this.savedCompleted ? 'COMPLETED' : retry ? 'FAILED' : 'AVAILABLE';
+        this.state = this.savedCompleted ? 'COMPLETED' : 'AVAILABLE';
       }
     }, { type: 'mission', focusPoints: this.dialogueFocusPoints() });
   }
@@ -424,7 +421,7 @@ export class TwinCatsChallenge {
       this.player.isAttacking = false;
       this.player.velocity.set(0, 0, 0);
       this.player.forceIdle();
-      this.state = this.savedCompleted ? 'COMPLETED' : this.state === 'FAILED' ? 'FAILED' : 'AVAILABLE';
+      this.state = this.savedCompleted ? 'COMPLETED' : 'AVAILABLE';
       after?.();
     }, { type: 'narrative', focusPoints: this.dialogueFocusPoints() });
   }
@@ -617,31 +614,30 @@ export class TwinCatsChallenge {
   }
 
   private beginChallenge(): void {
-    this.elapsed = 0;
+    this.challengeAccepted = true;
     this.collectedCount = 0;
-    this.activeLetterIndex = 0;
+    this.collectedLetters.fill(false);
     this.activeLetterAge = 0;
-    this.hudEntryElapsed = 0;
-    this.state = 'STARTING';
+    this.state = 'ACTIVE';
     this.cameraController.setTarget(this.player.mesh);
     this.cameraController.snapBehindTarget();
     void this.audio.startSilvioMissionMusic();
     this.hud.showLetterChallenge();
-    this.hud.updateLetterChallenge(60, this.collectedCount);
+    this.hud.updateLetterChallenge(this.collectedCount, this.collectedLetters);
+    this.setAllLettersVisible();
   }
 
-  private setActiveLetter(index: number): void {
-    this.letterRoots.forEach((letter) => {
-      if (letter) { letter.visible = false; this.scene.remove(letter); }
+  private setAllLettersVisible(): void {
+    this.letterRoots.forEach((letter, index) => {
+      const point = LETTER_POSITIONS[index];
+      if (!letter || !point || this.collectedLetters[index]) return;
+      // Use the actual walkable temple deck where the collectible is inside
+      // the temple footprint. Terrain height alone places it below the raised
+      // stone floor and altar rim.
+      letter.position.set(point.x, this.getLetterSurfaceHeight(point.x, point.y) + 0.9, point.y);
+      letter.visible = true;
+      this.scene.add(letter);
     });
-    if (index < 0 || index >= LETTERS.length) return;
-    const letter = this.letterRoots[index];
-    const point = LETTER_POSITIONS[index];
-    if (!letter || !point) return;
-    letter.position.set(point.x, this.getTerrainHeight(point.x, point.y) + 0.025, point.y);
-    letter.visible = true;
-    this.scene.add(letter);
-    this.createMagicBurst(letter.position, 10);
   }
 
   public update(delta: number, playerPos: THREE.Vector3, gameplayActive: boolean): void {
@@ -656,32 +652,20 @@ export class TwinCatsChallenge {
       return;
     }
 
-    // Let the HUD complete its 620 ms entrance before starting the 60-second
-    // clock or enabling the first pickup. Movement remains unlocked.
-    if (this.state === 'STARTING') {
-      this.hudEntryElapsed += safeDelta;
-      if (this.hudEntryElapsed >= 0.64) {
-        this.state = 'ACTIVE';
-        this.setActiveLetter(0);
-      }
-      return;
-    }
-
     if (this.state === 'ACTIVE') {
-      this.elapsed += safeDelta;
       this.activeLetterAge += safeDelta;
-      const remaining = Math.max(0, 60 - this.elapsed);
-      this.hud.updateLetterChallenge(remaining, this.collectedCount);
-      const letter = this.letterRoots[this.activeLetterIndex];
-      if (letter) {
-        letter.position.y = this.getTerrainHeight(letter.position.x, letter.position.z) + 0.82 + Math.sin(this.activeLetterAge * 2.2) * 0.12;
+      for (let index = 0; index < this.letterRoots.length; index++) {
+        if (this.collectedLetters[index]) continue;
+        const letter = this.letterRoots[index];
+        if (!letter) continue;
+        letter.position.y = this.getLetterSurfaceHeight(letter.position.x, letter.position.z) + 0.9 + Math.sin(this.activeLetterAge * 2.2) * 0.12;
         letter.rotation.y = (letter.userData.approachYaw as number) + Math.sin(this.activeLetterAge * 0.7) * 0.12;
         this.updateLetterMagic(letter, this.activeLetterAge);
         if (Math.hypot(playerPos.x - letter.position.x, playerPos.z - letter.position.z) < this.pickupRadius && Math.abs(playerPos.y - letter.position.y) < 2.2) {
-          this.collectActiveLetter();
+          this.collectLetter(index);
+          if (this.state !== 'ACTIVE') return;
         }
       }
-      if (remaining <= 0 && this.state === 'ACTIVE') this.failChallenge();
       return;
     }
 
@@ -767,16 +751,20 @@ export class TwinCatsChallenge {
     positions.needsUpdate = true;
   }
 
-  private collectActiveLetter(): void {
-    if (this.state !== 'ACTIVE') return;
-    if (this.activeLetterIndex !== this.collectedCount) return;
-    const pickedPosition = this.letterRoots[this.activeLetterIndex]?.position.clone();
+  private collectLetter(index: number): void {
+    if (this.state !== 'ACTIVE' || this.collectedLetters[index]) return;
+    const letter = this.letterRoots[index];
+    const pickedPosition = letter?.position.clone();
+    this.collectedLetters[index] = true;
+    if (letter) {
+      letter.visible = false;
+      this.scene.remove(letter);
+    }
     this.audio.playMagicLetterPickup();
     if (pickedPosition) this.createMagicBurst(pickedPosition, 16);
-    this.collectedCount = Math.min(LETTERS.length, this.collectedCount + 1);
-    const nextIndex = this.collectedCount;
+    this.collectedCount = this.collectedLetters.filter(Boolean).length;
+    this.hud.updateLetterChallenge(this.collectedCount, this.collectedLetters);
     if (this.collectedCount >= LETTERS.length) {
-      this.setActiveLetter(-1);
       this.state = 'COMPLETED';
       this.savedCompleted = true;
       this.hud.hideLetterChallenge();
@@ -784,22 +772,6 @@ export class TwinCatsChallenge {
       this.showVictoryDialogue();
       return;
     }
-    this.activeLetterIndex = nextIndex;
-    this.activeLetterAge = 0;
-    this.setActiveLetter(nextIndex);
-    this.hud.updateLetterChallenge(Math.max(0, 60 - this.elapsed), this.collectedCount);
-  }
-
-  private failChallenge(): void {
-    if (this.state !== 'ACTIVE') return;
-    const recovered = this.collectedCount;
-    this.setActiveLetter(-1);
-    this.activeLetterIndex = -1;
-    this.state = 'FAILED';
-    this.clearBursts();
-    this.hud.hideLetterChallenge();
-    void this.audio.stopSilvioMissionMusic();
-    this.hud.showMissionNotice('¡TIEMPO AGOTADO!', `Has conseguido ${recovered} de 6 letras.`);
   }
 
   private createMagicBurst(position: THREE.Vector3, count: number): void {
@@ -851,7 +823,15 @@ export class TwinCatsChallenge {
     this.savedCompleted = completed;
     if (completed) {
       this.state = 'COMPLETED';
+      this.letterRoots.forEach((letter) => {
+        if (letter) { letter.visible = false; this.scene.remove(letter); }
+      });
       if (!this.rewardCollected) void this.ensureRewardSpawned();
+    } else if (this.letterAssetsReady) {
+      this.state = 'AVAILABLE';
+      this.letterRoots.forEach((letter) => {
+        if (letter) { letter.visible = false; this.scene.remove(letter); }
+      });
     }
   }
 
@@ -875,13 +855,14 @@ export class TwinCatsChallenge {
   }
 
   public cancel(): void {
-    if (this.state === 'ACTIVE' || this.state === 'STARTING' || this.state === 'DIALOGUE') {
-      this.setActiveLetter(-1);
-      this.activeLetterIndex = -1;
+    if (this.state === 'ACTIVE' || this.state === 'DIALOGUE') {
       this.collectedCount = 0;
-      this.elapsed = 0;
-      this.hudEntryElapsed = 0;
+      this.collectedLetters.fill(false);
+      this.activeLetterAge = 0;
       this.state = this.savedCompleted ? 'COMPLETED' : 'AVAILABLE';
+      // Once accepted, the hunt remains visible around the map so the player
+      // can keep exploring after opening or closing the dialogue/menu.
+      if (!this.savedCompleted && this.letterAssetsReady && this.challengeAccepted) this.setAllLettersVisible();
     }
     this.player.isControlsLocked = false;
     this.player.isMovementLocked = false;

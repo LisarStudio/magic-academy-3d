@@ -198,16 +198,16 @@ export class AnimationController {
 
   private registerClip(clip: THREE.AnimationClip): void {
     if (!this.mixer || this.allActions.has(clip.name)) return;
-    // The imported clips use pelvis rotations that tilt the complete retargeted
-    // rig, often upside down. Preserve each clip's arm/leg choreography while
-    // letting the character root and camera own whole-body orientation.
     const stableClip = clip.clone();
+    // Most supplied FBX pelvis tracks carry source-rig pitch/roll that tilts
+    // the shipped body face-down. Keep authored limb/torso motion intact, and
+    // retain the pelvis only for the intentional full somersault.
     stableClip.tracks = stableClip.tracks.filter((track) => {
       if (!track.name.endsWith('.quaternion')) return true;
       const bracketedBone = track.name.match(/\.bones\[(.*?)\]\.quaternion$/);
       const boneName = bracketedBone?.[1] ?? track.name.slice(0, -'.quaternion'.length);
       const normalizedName = boneName.toLowerCase().replace(/[^a-z]/g, '');
-      return normalizedName !== 'hips' && normalizedName !== 'mixamorighips';
+      return (normalizedName !== 'hips' && normalizedName !== 'mixamorighips') || clip.name === 'Wukong_NoWood_DoubleJump';
     });
     const action = this.mixer.clipAction(stableClip);
     if (['TakeItem', 'CastSpell', 'Wukong_NoWood_Kick', 'Idle_Kick', 'Wukong_NoWood_DoubleJump', 'Wukong_NoWood_HardLanding', 'Atack_Jump', 'Dodge_Back', 'Swing_To_Land', 'Swing_To_Land2', 'Climbing', 'Climbing_To_Top', 'Continue', 'Death_From_Right', 'Death', 'Reaction', 'Step_Backward'].includes(clip.name) || clip.name.includes('Jump') || clip.name.startsWith('Idle_')) {
@@ -365,23 +365,50 @@ export class AnimationController {
   }
 
   public playAirAttack(onImpact: () => void, onComplete: () => void): void {
-    // Use the same quick kick the player uses on the ground. The supplied
-    // Atack_Jump FBX is a longer acrobatic move and leaves an unresponsive hang
-    // in mid-air, so it is not the combat animation for this input.
+    // Air combat has its own authored attack; reusing the ground kick makes
+    // both legs lift together and reads like a floating split in mid-air.
+    if (this.allActions.has('Atack_Jump')) {
+      this.playOneShot('Atack_Jump', onComplete, 1.15, 0.38, onImpact);
+      return;
+    }
     this.playWukongKick(onImpact, onComplete);
   }
 
-  /** Play the dedicated double-jump pose while leaving the body upright. With
-   * the staff equipped, use the regular jump pose to avoid weapon clipping.
-   * Falling and landing can still take over naturally. */
+  /** Play Wukong's authored spin for the second jump in either weapon mode.
+   * The staff uses its independent hand/back sockets, so it no longer needs
+   * to suppress this animation when equipped. */
   public playDoubleJump(): void {
-    // This authored double-jump is unarmed. Reuse the armed jump when the
-    // staff is equipped so the carried weapon does not clip through the pose.
-    if (this.isArmed || !this.allActions.has('Wukong_NoWood_DoubleJump')) {
+    if (!this.allActions.has('Wukong_NoWood_DoubleJump')) {
       this.playState('Jump', 0.08);
       return;
     }
-    this.playState('Wukong_NoWood_DoubleJump', 0.08);
+    const action = this.allActions.get('Wukong_NoWood_DoubleJump')!;
+    if (this.oneShotFinishedListener && this.mixer) {
+      this.mixer.removeEventListener('finished', this.oneShotFinishedListener as any);
+      this.oneShotFinishedListener = null;
+    }
+    if (this.currentAction && this.currentAction !== action) this.currentAction.fadeOut(0.08);
+    this.idleCyclePhase = null;
+    this.isPlayingOneShot = true;
+    this.oneShotAction = action;
+    this.oneShotOnMarker = null;
+    this.oneShotMarkerTime = -1;
+    this.oneShotMarkerFired = false;
+    // One authored flip lasts 1.67 s, while the second-jump arc is about half
+    // a second. Match the clip to that airtime so the full roll is visible
+    // before landing instead of cutting off halfway through the somersault.
+    action.reset().setLoop(THREE.LoopRepeat, Infinity).setEffectiveTimeScale(3.35).setEffectiveWeight(1).fadeIn(0.04).play();
+    action.clampWhenFinished = false;
+    this.currentAction = action;
+    this.currentState = 'Wukong_NoWood_DoubleJump';
+  }
+
+  /** End the looping somersault only after the player has landed. */
+  public finishDoubleJump(): void {
+    if (this.oneShotAction?.getClip().name !== 'Wukong_NoWood_DoubleJump') return;
+    this.oneShotAction.fadeOut(0.12);
+    this.oneShotAction = null;
+    this.isPlayingOneShot = false;
   }
 
   public playBackwardDodge(onComplete: () => void): void {
@@ -503,76 +530,9 @@ export class AnimationController {
   }
 
   public playWukongKick(onImpact: () => void, onComplete: () => void): void {
-    this.idleCyclePhase = null;
-    const action = this.allActions.get('Wukong_NoWood_Kick');
-    if (!action || !this.mixer) {
-      onImpact();
-      onComplete();
-      return;
-    }
-
-    this.isPlayingOneShot = true;
-
-    if (this.currentAction && this.currentAction !== action) {
-      this.currentAction.fadeOut(0.1);
-    }
-
-    action.reset();
-    action.setLoop(THREE.LoopOnce, 1);
-    action.clampWhenFinished = true;
-    action.setEffectiveWeight(1.0);
-    action.setEffectiveTimeScale(1.4);
-    action.fadeIn(0.08).play();
-    this.currentAction = action;
-
-    let hasImpacted = false;
-    let isFinished = false;
-    const clipDuration = action.getClip().duration;
-    const impactTimeThreshold = clipDuration * 0.42; // New kick's leg extension reaches contact at about frame 20/49.
-
-    const checkMarker = () => {
-      if (!hasImpacted && action.time >= impactTimeThreshold) {
-        hasImpacted = true;
-        onImpact();
-      }
-    };
-
-    const finishSequence = () => {
-      if (isFinished) return;
-      isFinished = true;
-      this.mixer?.removeEventListener('finished', onFinished as any);
-      if (!hasImpacted) {
-        hasImpacted = true;
-        onImpact();
-      }
-      this.isPlayingOneShot = false;
-      onComplete();
-      this.playPendingReaction();
-    };
-
-    const onFinished = (e: { action: THREE.AnimationAction }) => {
-      if (e.action === action) {
-        finishSequence();
-      }
-    };
-
-    this.mixer.addEventListener('finished', onFinished as any);
-
-    // Fail-safe timeout: ensure player controls always unlock even if animation finishes off-screen
-    const expectedDurationMs = ((clipDuration / 1.4) + 0.15) * 1000;
-    setTimeout(() => {
-      if (!isFinished) {
-        finishSequence();
-      }
-    }, Math.max(300, expectedDurationMs));
-
-    const updateCheck = () => {
-      if (this.isPlayingOneShot && this.currentAction === action && !isFinished) {
-        checkMarker();
-        if (!hasImpacted) requestAnimationFrame(updateCheck);
-      }
-    };
-    requestAnimationFrame(updateCheck);
+    // Use the original authored Wukong kick at near-natural speed; the impact
+    // marker lands during its forward extension instead of a rushed hover pose.
+    this.playOneShot('Wukong_NoWood_Kick', onComplete, 1.1, 0.42, onImpact);
   }
 
   public playHardLanding(onComplete: () => void): void {

@@ -5,6 +5,7 @@ import ts from 'typescript';
 const source = await readFile(new URL('../src/core/StartupHandoff.ts', import.meta.url), 'utf8');
 const menuSource = await readFile(new URL('../src/ui/MainMenu.ts', import.meta.url), 'utf8');
 const gameSource = await readFile(new URL('../src/core/Game.ts', import.meta.url), 'utf8');
+const htmlSource = await readFile(new URL('../index.html', import.meta.url), 'utf8');
 const compiled = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 },
 }).outputText;
@@ -30,6 +31,20 @@ assert.equal(optionalFinished, true, 'optional scenery must continue after hando
 const optionalError = new Error('optional asset failed');
 await prepareStartupHandoff(async () => {}, async () => { throw optionalError; }, (error) => errors.push(error));
 assert.deepEqual(errors, [optionalError], 'optional errors must be reported without failing the handoff');
+
+assert.match(htmlSource, /id="studio-intro-video"[^>]*src="\.\/assets\/cinematics\/lisar-studio-startup\.mp4\?v=__WUKONG_RELEASE_VERSION__"[^>]*autoplay muted playsinline preload="auto" fetchpriority="high"/, 'the studio ident must begin loading and muted autoplay directly from the page markup');
+assert.match(await readFile(new URL('../vite.config.ts', import.meta.url), 'utf8'), /transformIndexHtml\(html\)[\s\S]*replaceAll\('__WUKONG_RELEASE_VERSION__', version\)/, 'the intro asset cache key must always match the package version in the current build');
+assert.match(htmlSource, /id="loading-panel" class="loading-panel hidden"/, 'the preparation card must not be visible during normal first-page startup');
+const startupStart = gameSource.indexOf('public async start(): Promise<void>');
+const startupEnd = gameSource.indexOf('private async prepareGameplay()', startupStart);
+const startup = gameSource.slice(startupStart, startupEnd);
+assert.match(startup, /scheduleLoopFrame\(\)[\s\S]*prepareMusic\(\)[\s\S]*prepareIntroVideo\(\)[\s\S]*playIntro\(\)/, 'start the cinematic immediately while music and the next video prepare in the background');
+assert.doesNotMatch(startup, /showMobileIntroGate|await Promise\.all\(\[musicPreparation, introVideoPreparation\]\)/, 'do not gate mobile or desktop startup on a Comenzar prompt or media readiness');
+const playIntroStart = menuSource.indexOf('public async playIntro(');
+const playIntroEnd = menuSource.indexOf('private async playStudioIntro()', playIntroStart);
+const playIntro = menuSource.slice(playIntroStart, playIntroEnd);
+assert.match(playIntro, /await this\.playStudioIntro\(\)[\s\S]*const audioStart[\s\S]*void audioStart\.then[\s\S]*await this\.startIntroVideo\(\)/, 'play the studio ident, then continue the intro without waiting for audio permission');
+assert.doesNotMatch(playIntro, /showIntroStartPrompt/, 'an autoplay audio restriction must not restore the startup gate');
 
 const transitionStart = menuSource.indexOf('private async finishTransition(): Promise<void>');
 const transitionEnd = menuSource.indexOf('private async clearStartCinematicUnderLoading()', transitionStart);
@@ -59,6 +74,8 @@ assert.notEqual(frameWaitEnd, -1, 'first gameplay frame confirmation must exist'
 const frameWait = gameSource.slice(frameWaitStart, frameWaitEnd);
 assert.doesNotMatch(frameWait, /if\s*\(renderer\.info\.render\.calls\s*>\s*0\)\s*return Promise\.resolve/, 'stale draw-call stats from the menu must not skip the fresh gameplay render');
 assert.match(gameSource, /private confirmGameplayFrame\(\): void[\s\S]*renderer\.info\.render\.calls > 0[\s\S]*firstGameplayFrameWaiter/, 'only acknowledge startup after WebGL submits a fresh scene render');
+assert.match(gameSource, /worldFloorReady[\s\S]*isGameplayWorldVisible\(\)[\s\S]*playerInScene[\s\S]*renderer\.info\.render\.calls > 0 && worldFloorReady && playerInScene/, 'keep the loading veil up until the active level floor and Wukong are in the rendered scene');
+assert.match(await readFile(new URL('../src/levels/LevelToyStory.ts', import.meta.url), 'utf8'), /public isGameplayWorldVisible\(\): boolean[\s\S]*this\.cryptWalkableSurfaces\.some\(hasGeometry\)[\s\S]*this\.worldTerrainMesh/, 'validate the outdoor terrain or crypt floor for both Continue and New Game');
 const beginGameplayStart = gameSource.indexOf('private beginGameplay(');
 const beginGameplayEnd = gameSource.indexOf('private scheduleDeferredAnimationStreaming()', beginGameplayStart);
 const beginGameplay = gameSource.slice(beginGameplayStart, beginGameplayEnd);
@@ -69,7 +86,20 @@ const beginTransitionEnd = menuSource.indexOf('private async finishTransition()'
 assert.notEqual(beginTransitionStart, -1, 'new-game and continue transitions must exist');
 assert.notEqual(beginTransitionEnd, -1, 'transition setup must end before its completion handler');
 const beginTransition = menuSource.slice(beginTransitionStart, beginTransitionEnd);
-assert.match(beginTransition, /if \(mode === 'new'\) this\.primeStoryMedia\(\);\s*else this\.primeLevelTransitionMedia\(\)/, 'new-game gesture must prime prologue media while continue primes level-transition clips');
+assert.match(beginTransition, /if \(mode === 'new'\) this\.primeStoryMedia\(\);/, 'only New Game should prime prologue media before the transition');
+assert.match(beginTransition, /if \(mode === 'continue'\)[\s\S]*this\.idleVideo\.pause\(\)[\s\S]*void this\.finishTransition\(\)[\s\S]*return;/, 'Continue must bypass the new-game transition video and enter the loading handoff immediately');
+const requestStartStart = menuSource.indexOf('private requestStart(mode: StartMode): void');
+const requestStartEnd = menuSource.indexOf('/** The same three-slot selector', requestStartStart);
+const requestStart = menuSource.slice(requestStartStart, requestStartEnd);
+assert.match(requestStart, /const slots = getSaveSlots\(\)[\s\S]*const activeSlot = getActiveSaveSlot\(\)[\s\S]*void this\.beginTransition\('continue', slotId\)/, 'Continue from the title screen must resume the active save directly without an intermediate slot picker');
+assert.match(requestStart, /slots\[activeSlot\][\s\S]*slots\.reduce\(\(latestSlot/, 'when the active slot is empty, Continue must choose the newest valid save');
+assert.match(menuSource, /this\.continueButton\.disabled = !canContinue;/, 'Continue must remain available while the unrelated new-game video is preparing');
+const playerSource = await readFile(new URL('../src/player/PlayerController.ts', import.meta.url), 'utf8');
+assert.match(playerSource, /this\.staffBackRestPose = captureStaffBackRestPose\(backSocket\)/, 'capture the authored back mount before any temporary aerial reparenting');
+assert.match(playerSource, /attachStaffBackSocket\(socket, parent, active \? null : this\.staffBackRestPose\)/, 'restore the original staff mount after the double-jump roll');
+assert.match(await readFile(new URL('../src/player/StaffBackSocket.ts', import.meta.url), 'utf8'), /if \(socket\.parent !== parent\) parent\.attach\(socket\)[\s\S]*socket\.position\.copy\(restPose\.position\)[\s\S]*socket\.quaternion\.copy\(restPose\.quaternion\)[\s\S]*socket\.scale\.copy\(restPose\.scale\)/, 'socket helper must restore the original position, orientation, and scale');
+assert.match(await readFile(new URL('./verify-staff-back-socket.mjs', import.meta.url), 'utf8'), /assert\.equal\(socket\.parent, torso[\s\S]*assert\.ok\(socket\.position\.distanceTo\(restPose\.position\)/, 'staff socket transform must be exercised with Three.js runtime assertions');
+assert.match(playerSource, /public attachStaffToBack\(\): void \{[\s\S]*this\.setStaffBackFollowTorso\(false\)[\s\S]*this\.staffBackMesh\.visible = true/, 'equipping or collecting the staff must restore its authored back socket before showing it');
 const prologuePrimeStart = menuSource.indexOf('private primeStoryMedia(): void');
 const prologuePrimeEnd = menuSource.indexOf('private primeStorySoundtrack(): void', prologuePrimeStart);
 const prologuePrime = menuSource.slice(prologuePrimeStart, prologuePrimeEnd);
@@ -84,6 +114,13 @@ const soundtrackPrimeEnd = menuSource.indexOf('private async fadeStoryMusic(', s
 const soundtrackPrime = menuSource.slice(soundtrackPrimeStart, soundtrackPrimeEnd);
 assert.match(soundtrackPrime, /music\.volume = 0;[\s\S]*music\.muted = true[\s\S]*if \(this\.storyOverlay\) return[\s\S]*music\.pause\(\)/, 'a delayed soundtrack primer must not stop the live story music');
 
+const storyVoiceStart = menuSource.indexOf('await voice.play();', menuSource.indexOf('const startNarration ='));
+const storyVoiceEnd = menuSource.indexOf('})();', storyVoiceStart);
+assert.notEqual(storyVoiceStart, -1, 'page narration playback must be awaited so delayed browser starts can be cancelled');
+const storyVoicePlayback = menuSource.slice(storyVoiceStart, storyVoiceEnd);
+assert.match(storyVoicePlayback, /await voice\.play\(\)[\s\S]*!this\.storyOverlay \|\| this\.storyVoice !== voice \|\| renderToken !== pageRenderToken[\s\S]*voice\.pause\(\)/, 'a narration that starts after Enter advances must immediately stop instead of speaking over later pages');
+assert.match(storyVoicePlayback, /catch \(error\) \{[\s\S]*!this\.storyOverlay \|\| this\.storyVoice !== voice \|\| renderToken !== pageRenderToken[\s\S]*scheduleFallback\(\)/, 'a delayed failure from a skipped page must not install a timer on the next page');
+
 const essentialError = new Error('essential player failed');
 await assert.rejects(
   prepareStartupHandoff(async () => { throw essentialError; }, async () => {}, () => {}),
@@ -91,4 +128,4 @@ await assert.rejects(
   'essential preparation errors must still fail the handoff',
 );
 
-console.log(JSON.stringify({ result: 'PASS', checks: 15 }, null, 2));
+console.log(JSON.stringify({ result: 'PASS', checks: 26 }, null, 2));

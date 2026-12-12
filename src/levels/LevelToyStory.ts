@@ -342,11 +342,27 @@ export class LevelToyStory {
 
   /** Keep the player ground resolver on the crypt floor during transitions. */
   public isPlayerInsideCuriosityCrypt(): boolean {
-    return this.isInsideCuriosityCrypt && isPositionInsideCryptSaveBounds(
-      this.player.mesh.position,
-      this.curiosityCryptRoomEntry,
-      this.curiosityCryptFloorY,
-    );
+    // Save validation uses a tight vertical envelope to reject stale snapshots.
+    // Gameplay must not: jumping for the high cyan crystal exceeds that envelope
+    // and used to switch the ground resolver to the outdoor terrain mid-air.
+    const position = this.player.mesh.position;
+    return this.isInsideCuriosityCrypt &&
+      Math.abs(position.x - this.curiosityCryptRoomEntry.x) <= 16.25 &&
+      Math.abs(position.z - this.curiosityCryptRoomEntry.z) <= 15.25;
+  }
+
+  private getCuriosityCryptExteriorLandingPosition(): THREE.Vector3 {
+    const x = this.curiosityCryptSurface.x;
+    const z = this.curiosityCryptSurface.z + 3.0;
+    return new THREE.Vector3(x, this.getTerrainHeight(x, z) + 0.08, z);
+  }
+
+  private restoreExteriorGroundVisibility(): void {
+    if (this.worldTerrainMesh) this.worldTerrainMesh.visible = true;
+    // The crypt hides instanced grass sectors on entry. Make them eligible
+    // immediately; the next culling pass trims them to the outdoor radius.
+    this.grassSectors.forEach((sector) => { sector.visible = true; });
+    this.grassCullElapsed = 0;
   }
 
   /** Restore the saved room state before the first Continue frame is shown. */
@@ -393,6 +409,15 @@ export class LevelToyStory {
   /** Only the three low altar surfaces need extra ground sampling underground. */
   public getCuriosityCryptWalkableSurfaces(): THREE.Mesh[] {
     return this.cryptWalkableSurfaces;
+  }
+
+  /** The loading veil may only clear once the floor for the active space is renderable. */
+  public isGameplayWorldVisible(): boolean {
+    const hasGeometry = (mesh: THREE.Mesh): boolean => mesh.visible &&
+      (mesh.geometry.getAttribute('position')?.count ?? 0) >= 3;
+    return this.isInsideCuriosityCrypt
+      ? this.cryptWalkableSurfaces.some(hasGeometry)
+      : !!this.worldTerrainMesh && hasGeometry(this.worldTerrainMesh);
   }
 
   private isVegetationNearPath(x: number, z: number, clearance = 1.8): boolean {
@@ -486,7 +511,7 @@ export class LevelToyStory {
         this.isInsideCuriosityCrypt = false;
         this.curiosityCryptTransitioning = false;
         this.isTeleportingToCrypt = false;
-        if (this.worldTerrainMesh) this.worldTerrainMesh.visible = true;
+        this.restoreExteriorGroundVisibility();
         for (const guardian of this.cryptGuardians) guardian.mesh.visible = false;
         this.player.isGrounded = false;
         this.player.jumpCount = 0;
@@ -978,7 +1003,7 @@ export class LevelToyStory {
 
     if (pavilionResult.status === 'fulfilled') {
       const pavilion = pavilionResult.value.scene;
-      const mainPavilion = placeAsset(pavilion, 'chinese_pavilion_intro_reference', 8.5, 20, 24);
+      const mainPavilion = placeAsset(pavilion, 'chinese_pavilion_intro_reference', 8.5, 20, 24, Math.PI);
       const westPavilion = placeAsset(pavilion, 'chinese_pavilion_west_landmark', 8.5, -55, -75);
       applyGoldenTempleLut(mainPavilion);
       applyGoldenTempleLut(westPavilion);
@@ -5199,7 +5224,12 @@ export class LevelToyStory {
     );
     voidPlane.position.set(0, 0.02, 0.08);
     this.curiosityCryptMouth.add(voidPlane);
-    const caveStone = new THREE.MeshStandardMaterial({ color: 0x34323a, roughness: 0.96, flatShading: true });
+    // Reuse the already compiled outdoor stone shader features. A fresh
+    // flat-shaded material here made the first visible crypt rocks request a
+    // new shader program at the same moment the mechanism opened.
+    const caveStone = stoneMat.clone() as THREE.MeshStandardMaterial;
+    caveStone.color.setHex(0x34323a);
+    caveStone.roughness = 0.96;
     const caveRockPositions = [
       [-1.8, 0.6, 0], [-1.95, 1.35, 0.02], [-1.45, 2.55, 0], [-0.65, 3.0, 0],
       [0.25, 3.08, 0], [1.15, 2.78, 0], [1.8, 2.0, 0], [1.95, 1.05, 0], [1.7, 0.45, 0]
@@ -5216,10 +5246,17 @@ export class LevelToyStory {
       new THREE.MeshBasicMaterial({ color: 0xff552c, toneMapped: false }));
     mouthRing.position.set(0, 1.62, 0.12);
     this.curiosityCryptMouth.add(mouthRing);
-    this.cryptEntranceGlow = new THREE.PointLight(0xff5a24, 0.7, 5.5, 2);
-    this.cryptEntranceGlow.position.set(0, 1.35, 0.6);
+    // Keep the entrance light in the scene from startup, at zero energy while
+    // closed. Adding a PointLight when the mechanism is activated changes the
+    // light-count shader variants used across the whole outdoor scene.
+    this.cryptEntranceGlow = new THREE.PointLight(0xff5a24, 0, 11, 2);
+    this.cryptEntranceGlow.position.set(
+      this.curiosityCryptSurface.x,
+      this.curiosityCryptSurface.y + 1.35,
+      this.curiosityCryptSurface.z + 0.6,
+    );
     this.cryptEntranceGlow.castShadow = false;
-    this.curiosityCryptMouth.add(this.cryptEntranceGlow);
+    scene.add(this.cryptEntranceGlow);
     // Show a low-energy spiral in the existing dark cave opening. The entrance
     // prompt/teleport remains disabled until the lever reveal reaches its end.
     this.curiosityCryptMouth.visible = this.isLavaVaultOpen;
@@ -7206,6 +7243,14 @@ export class LevelToyStory {
       this.sceneManager.scene,
       twinsPosition,
       (x, z) => this.getTerrainHeight(x, z),
+      (x, z) => {
+        const halfWidth = this.centralTempleFloorWidth * 0.5 - 0.7;
+        const halfDepth = this.centralTempleFloorDepth * 0.5 - 0.7;
+        const onTempleDeck = this.centralTempleFloorTopY !== null &&
+          Math.abs(x) <= halfWidth &&
+          Math.abs(z - this.centralTempleFloorCenterZ) <= halfDepth;
+        return onTempleDeck ? this.centralTempleFloorTopY! + 0.02 : this.getTerrainHeight(x, z);
+      },
       this.player,
       this.inputManager,
       (window as any).gameInstance?.hud,
@@ -7346,7 +7391,7 @@ export class LevelToyStory {
         // A crypt death must not restore an outdoor checkpoint's underground
         // coordinates (or keep the crypt ground resolver active after respawn).
         const cp = wasInsideCrypt
-          ? new THREE.Vector3(this.curiosityCryptSurface.x, this.curiosityCryptSurface.y + 0.2, this.curiosityCryptSurface.z + 3.0)
+          ? this.getCuriosityCryptExteriorLandingPosition()
           : this.checkpointManager.getActiveCheckpointPosition();
         if (wasInsideCrypt && lethalHit) this.respawnFromCuriosityCrypt = true;
         const damageApplied = this.player.takeDamage(dmg, cp);
@@ -7667,23 +7712,31 @@ export class LevelToyStory {
     this.player.isControlsLocked = true;
     this.player.isMovementLocked = true;
     this.player.forceIdle();
+    game.setKeysRewardCloseup?.(true);
     hud.showDialogueChoices(
-      'LISAR',
+      'LLAVES CELESTIALES',
       '¡Felicidades, has conseguido todas las llaves disponibles en este nivel! ¿Qué deseas hacer?',
       [
-        { label: 'Seguir explorando', value: 'accept' },
+        { label: 'Continuar explorando', value: 'accept' },
         { label: 'Volver al menú de inicio', value: 'decline' },
       ],
       (choice: 'accept' | 'decline') => {
         if (choice === 'decline') {
-          game.returnToMainMenu?.();
+          void game.openLevelSelectorFromGameplay?.();
           return;
         }
         this.player.isControlsLocked = false;
         this.player.isMovementLocked = false;
         game.saveGame?.(false);
       },
-      { placement: 'top', type: 'reward' },
+      {
+        placement: 'bottom',
+        type: 'level-exit',
+        cameraBehavior: {
+          onOpen: () => game.setKeysRewardCloseup?.(true),
+          onClose: () => game.setKeysRewardCloseup?.(false),
+        },
+      },
     );
   }
 
@@ -8640,7 +8693,7 @@ export class LevelToyStory {
       if (this.cryptPortalMaterial) this.cryptPortalMaterial.uniforms.uActivation.value = this.hatchOpenProgress;
       if (this.portalAsset) this.portalAsset.scale.y = 1.12 * (0.82 + this.hatchOpenProgress * 0.18);
       if (this.cryptEntranceGlow) {
-        this.cryptEntranceGlow.intensity = 0.7 + this.hatchOpenProgress * 4.1;
+        this.cryptEntranceGlow.intensity = this.isLavaVaultOpen ? 0.7 + this.hatchOpenProgress * 4.1 : 0;
         this.cryptEntranceGlow.distance = 5.5 + this.hatchOpenProgress * 5.5;
       }
       if (this.curiosityCryptMouth) this.curiosityCryptMouth.visible = this.isLavaVaultOpen && this.hatchOpenProgress > 0.01;
@@ -9323,11 +9376,11 @@ export class LevelToyStory {
         this.player.mesh.updateMatrixWorld(true);
       } else {
         for (const guardian of this.cryptGuardians) guardian.mesh.visible = false;
-        this.player.mesh.position.set(this.curiosityCryptSurface.x, this.curiosityCryptSurface.y + 0.08, this.curiosityCryptSurface.z + 3.0);
+        this.player.mesh.position.copy(this.getCuriosityCryptExteriorLandingPosition());
         this.isInsideCuriosityCrypt = false;
-        if (this.worldTerrainMesh) this.worldTerrainMesh.visible = true;
-        this.grassCullElapsed = 0;
-        this.player.isGrounded = false;
+        this.restoreExteriorGroundVisibility();
+        this.player.isGrounded = true;
+        this.player.jumpCount = 0;
         this.player.mesh.updateMatrixWorld(true);
       }
       sceneSwapMs = performance.now() - sceneSwapStartedAt;
@@ -9416,7 +9469,7 @@ export class LevelToyStory {
     if (this.cryptPortalMaterial) this.cryptPortalMaterial.uniforms.uActivation.value = this.hatchOpenProgress;
     if (this.portalAsset) this.portalAsset.scale.y = 1.12 * (0.82 + this.hatchOpenProgress * 0.18);
     if (this.cryptEntranceGlow) {
-      this.cryptEntranceGlow.intensity = 0.7 + this.hatchOpenProgress * 4.1;
+      this.cryptEntranceGlow.intensity = hatchOpen ? 0.7 + this.hatchOpenProgress * 4.1 : 0;
       this.cryptEntranceGlow.distance = 5.5 + this.hatchOpenProgress * 5.5;
     }
     if (this.curiosityCryptMouth) {

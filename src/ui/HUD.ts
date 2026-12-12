@@ -71,9 +71,7 @@ export class HUD {
   private dialogueChoices: Array<{ label: string; value: 'accept' | 'decline' }> = [];
   private selectedDialogueChoice = 0;
   private letterChallengePanelEl: HTMLElement;
-  private letterChallengeTimeEl: HTMLElement;
   private letterChallengeProgressEl: HTMLElement;
-  private letterChallengeNextEl: HTMLElement;
   private letterChallengeSlotsEl: HTMLElement;
   private letterChallengeSlotElements: HTMLElement[] = [];
   private missionNoticeTimer = 0;
@@ -169,9 +167,7 @@ export class HUD {
     this.dialogueOptionsEl = document.getElementById('dialogue-options')!;
     this.cinematicDialogueUI = new CinematicDialogueUI(this.dialogueBubbleEl, this.dialogueSpeakerEl);
     this.letterChallengePanelEl = document.getElementById('letter-challenge-hud')!;
-    this.letterChallengeTimeEl = document.getElementById('letter-challenge-time')!;
     this.letterChallengeProgressEl = document.getElementById('letter-challenge-progress')!;
-    this.letterChallengeNextEl = document.getElementById('letter-challenge-next')!;
     this.letterChallengeSlotsEl = document.getElementById('letter-challenge-slots')!;
     this.infoToastEl = document.createElement('aside');
     this.infoToastEl.id = 'hud-info-toast';
@@ -405,25 +401,17 @@ export class HUD {
   public showLetterChallenge(): void {
     this.letterChallengePanelEl.classList.remove('hidden', 'is-urgent');
     this.letterChallengePanelEl.setAttribute('aria-hidden', 'false');
-    this.letterChallengeTimeEl.textContent = '01:00';
     this.letterChallengeProgressEl.textContent = '0/6 recuperadas';
-    this.letterChallengeNextEl.textContent = 'Siguiente: W';
-    this.updateLetterChallenge(60, 0);
+    this.updateLetterChallenge(0, []);
     requestAnimationFrame(() => this.letterChallengePanelEl.classList.add('is-visible'));
   }
 
-  public updateLetterChallenge(secondsRemaining: number, collectedCount: number): void {
-    const seconds = Math.max(0, Math.ceil(secondsRemaining));
-    const minutesText = String(Math.floor(seconds / 60)).padStart(2, '0');
-    const secondsText = String(seconds % 60).padStart(2, '0');
-    this.letterChallengeTimeEl.textContent = `${minutesText}:${secondsText}`;
-    this.letterChallengePanelEl.classList.toggle('is-urgent', seconds <= 10);
+  public updateLetterChallenge(collectedCount: number, collectedLetters: readonly boolean[] = []): void {
     const count = Math.max(0, Math.min(6, Math.floor(collectedCount)));
     this.letterChallengeProgressEl.textContent = `${count}/6 recuperadas`;
-    this.letterChallengeNextEl.textContent = count < 6 ? `Siguiente: ${['W', 'U', 'K', 'O', 'N', 'G'][count]}` : '¡Completado!';
     this.letterChallengeSlotElements.forEach((slot, index) => {
-      const collected = index < count;
-      const next = index === count && count < 6;
+      const collected = collectedLetters[index] === true;
+      const next = false;
       slot.classList.toggle('is-collected', collected);
       slot.classList.toggle('is-next', next);
       slot.dataset.state = collected ? 'collected' : next ? 'target' : 'pending';
@@ -472,7 +460,10 @@ export class HUD {
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'dialogue-choice-button';
-      button.textContent = choice.label;
+      button.textContent = presentation.type === 'level-exit' || presentation.type === 'level-2-unlock'
+        ? (choice.value === 'accept' ? 'Seguir explorando' : 'Ir a selección de niveles')
+        : choice.label;
+      button.setAttribute('aria-label', button.textContent);
       button.setAttribute('aria-pressed', index === 0 ? 'true' : 'false');
       button.addEventListener('click', (event) => {
         event.preventDefault();
@@ -482,15 +473,19 @@ export class HUD {
       this.dialogueOptionsEl.appendChild(button);
     });
 
-    let charIndex = 0;
-    this.typewriterInterval = window.setInterval(() => {
-      if (charIndex >= text.length) {
-        window.clearInterval(this.typewriterInterval);
-        this.typewriterInterval = null;
-        return;
-      }
-      this.dialogueTextEl.textContent += text.charAt(charIndex++);
-    }, 24);
+    if (presentation.type === 'level-2-unlock') {
+      this.dialogueTextEl.textContent = text;
+    } else {
+      let charIndex = 0;
+      this.typewriterInterval = window.setInterval(() => {
+        if (charIndex >= text.length) {
+          window.clearInterval(this.typewriterInterval);
+          this.typewriterInterval = null;
+          return;
+        }
+        this.dialogueTextEl.textContent += text.charAt(charIndex++);
+      }, 24);
+    }
     this.dialogueChoiceKeyHandler = (event: KeyboardEvent) => {
       if (event.code === 'ArrowLeft' || event.code === 'ArrowUp') {
         event.preventDefault();

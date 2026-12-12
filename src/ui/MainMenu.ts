@@ -37,6 +37,7 @@ const LEGACY_PREFERENCES_KEY = 'lisar_menu_preferences_v1';
 
 export class MainMenu {
   private readonly callbacks: MainMenuCallbacks;
+  private readonly studioIntroVideo = document.getElementById('studio-intro-video') as HTMLVideoElement;
   private readonly introVideo = document.getElementById('intro-video') as HTMLVideoElement;
   private readonly idleVideo = document.getElementById('idle-video') as HTMLVideoElement;
   private readonly startVideo = document.getElementById('start-video') as HTMLVideoElement;
@@ -81,6 +82,7 @@ export class MainMenu {
     'Ayuda a Gekko para conseguir monedas.'
   ];
   private introStartPending = false;
+  private studioIntroCompleted = false;
   private introFallbackStarted = false;
   private introSkipPending = false;
   private introExitPending = false;
@@ -103,6 +105,13 @@ export class MainMenu {
     this.callbacks = callbacks;
     this.saveSlotMenu = new SaveSlotMenu((index) => callbacks.onProgressCoinTick?.(index));
     const base = import.meta.env.BASE_URL;
+    // Keep the source in index.html so the browser can begin decoding the
+    // muted studio ident before the 3D bootstrap has finished constructing.
+    this.studioIntroVideo.muted = true;
+    this.studioIntroVideo.playsInline = true;
+    this.studioIntroVideo.addEventListener('error', () => {
+      console.warn('[MainMenu] Lisar Studio ident is unavailable; continuing with the game intro.');
+    });
     const mobileMedia = window.matchMedia('(pointer: coarse)').matches || navigator.maxTouchPoints > 0;
     const introPath = mobileMedia
       ? 'assets/cinematics/optimized/wukong-intro-mobile.mp4'
@@ -133,7 +142,7 @@ export class MainMenu {
   }
 
   /** Return to the existing animated main menu without reloading the page. */
-  public async returnToMainMenu(): Promise<void> {
+  public async returnToMainMenu(waitForIdleVideoFrame = true): Promise<void> {
     this.transitionStarted = false;
     this.introExitPending = false;
     // Gameplay result and pause overlays are siblings of the title screen, so
@@ -160,9 +169,14 @@ export class MainMenu {
     this.callbacks.onReturnToMenu?.();
     this.idleVideo.currentTime = 0;
     try {
-      await this.idleVideo.play();
-      await this.waitForVideoFrame(this.idleVideo);
-      this.idleVideo.classList.add('is-visible');
+      const playback = this.idleVideo.play();
+      if (waitForIdleVideoFrame) {
+        await playback;
+        await this.waitForVideoFrame(this.idleVideo);
+        this.idleVideo.classList.add('is-visible');
+      } else {
+        void playback.then(() => this.idleVideo.classList.add('is-visible')).catch(() => this.idleVideo.classList.remove('is-visible'));
+      }
     } catch (error) {
       console.warn('[MainMenu] Idle menu video could not resume after returning from gameplay.', error);
       // Keep the main menu usable even when mobile Safari defers video playback.
@@ -505,31 +519,79 @@ export class MainMenu {
     this.introStartPending = true;
     try {
       this.setState('Loading');
+      await this.playStudioIntro();
       const audioStart = this.callbacks.onStartIntroMusic();
-
-      // On a Comenzar tap, start audio and video before yielding the browser's
-      // user activation. Awaiting audio first can make the video play() reject.
-      if (userInitiated) {
-        const videoStart = this.startIntroVideo();
-        const [audioStarted] = await Promise.all([audioStart, videoStart.then(() => true)]);
-        if (!audioStarted) this.showIntroStartPrompt();
-        return;
-      }
-
-      const audioStarted = await audioStart;
-      if (!audioStarted) {
-        this.showIntroStartPrompt();
-        return;
-      }
+      // Video playback is muted so browsers can autoplay it on first visit.
+      // Audio can be denied until the first user gesture; never hold the
+      // cinematic or show a "Comenzar" gate while that happens.
+      void audioStart.then((started) => {
+        if (!started) console.info('[MainMenu] Intro music will start after the browser receives a user gesture.');
+      }).catch((error: unknown) => console.warn('[MainMenu] Intro music is deferred by the browser.', error));
       await this.startIntroVideo();
     } catch (error) {
       const mediaError = error instanceof Error ? error : new Error(String(error));
       console.error('[MainMenu] Intro playback failed:', this.describeVideoFailure(this.introVideo, mediaError));
-      if (mediaError.name === 'NotAllowedError') this.showIntroStartPrompt();
+      if (mediaError.name === 'NotAllowedError' && !userInitiated) {
+        console.warn('[MainMenu] Browser blocked the studio ident; continuing directly to the game intro.', mediaError);
+        this.studioIntroCompleted = true;
+        try {
+          await this.startIntroVideo();
+        } catch (fallbackError) {
+          console.error('[MainMenu] Game intro autoplay is also blocked.', fallbackError);
+          this.handleIntroMediaError();
+        }
+      }
       else this.handleIntroMediaError();
     } finally {
       this.introStartPending = false;
     }
+  }
+
+  private async playStudioIntro(): Promise<void> {
+    if (this.studioIntroCompleted) return;
+    const video = this.studioIntroVideo;
+    // The HTML element starts autoplay while the renderer bootstraps. Preserve
+    // that head start instead of seeking back and visibly restarting the ident.
+    if (video.ended || (Number.isFinite(video.duration) && video.currentTime >= video.duration)) {
+      video.currentTime = 0;
+    }
+    video.onended = null;
+    video.onerror = null;
+    video.classList.add('is-visible');
+    let endWatchdog = 0;
+    const ended = new Promise<void>((resolve) => {
+      const finish = () => {
+        window.clearTimeout(endWatchdog);
+        resolve();
+      };
+      video.onended = finish;
+      video.onerror = finish;
+      // A stalled/corrupt ident must not trap startup indefinitely.
+      endWatchdog = window.setTimeout(() => {
+        video.pause();
+        finish();
+      }, 30_000);
+    });
+    try {
+      // Muted inline playback is allowed to autoplay on mobile Safari and
+      // desktop browsers, so the ident can begin without a startup prompt.
+      await video.play();
+      await this.waitForVideoFrame(video);
+      await ended;
+      this.studioIntroCompleted = true;
+    } catch (error) {
+      video.pause();
+      video.classList.remove('is-visible');
+      if (error instanceof Error && error.name === 'NotAllowedError') throw error;
+      console.warn('[MainMenu] Lisar Studio ident playback failed; continuing with the game intro.', error);
+      // Missing or unreadable studio video must never strand the user before
+      // the game intro.
+      this.studioIntroCompleted = true;
+    } finally {
+      video.onended = null;
+      video.onerror = null;
+    }
+    video.classList.remove('is-visible');
   }
 
   private async startIntroVideo(): Promise<void> {
@@ -557,24 +619,6 @@ export class MainMenu {
         if (this.state === 'Intro' && !this.introExitPending) this.introSkipButton.classList.add('is-visible');
       });
     }
-  }
-
-  private showIntroStartPrompt(): void {
-    this.hideIntroSkip();
-    this.introVideo.pause();
-    this.introVideo.currentTime = 0;
-    this.introVideo.classList.add('is-visible');
-    this.mainMenu.classList.add('hidden');
-    this.loadingPanel.classList.remove('hidden');
-    this.loadingPanel.classList.remove('is-dismissing');
-    document.getElementById('loading-status')!.textContent = 'Todo está listo. Pulsa Comenzar para iniciar la aventura con música.';
-    document.getElementById('loading-percent')!.textContent = 'Listo';
-    const progress = document.getElementById('loading-progress')!;
-    progress.classList.remove('loading-progress-indeterminate');
-    progress.style.width = '100%';
-    document.getElementById('btn-retry-loading')!.classList.add('hidden');
-    this.startIntroButton.classList.remove('hidden');
-    this.setState('Loading');
   }
 
   private handleIntroMediaError(): void {
@@ -817,12 +861,20 @@ export class MainMenu {
 
   private requestStart(mode: StartMode): void {
     if (this.state !== 'MenuIdle' || this.transitionStarted) return;
-    if (!this.startVideoReady) return;
     if (mode === 'continue') {
-      if (!this.hasValidSave()) { this.refreshContinueButton(); return; }
-      this.openSaveSlots('continue');
+      const slots = getSaveSlots();
+      const activeSlot = getActiveSaveSlot();
+      const slotId = slots[activeSlot]
+        ? activeSlot
+        : slots.reduce((latestSlot, save, index) => save && (!slots[latestSlot] || (save.timestamp ?? 0) > (slots[latestSlot]?.timestamp ?? 0)) ? index : latestSlot, -1);
+      if (slotId < 0) { this.refreshContinueButton(); return; }
+      // Continue means resume the last active save. Start the loading veil on
+      // the very same click instead of making the player open the slot picker
+      // first; the full slot manager remains available from the pause menu.
+      void this.beginTransition('continue', slotId);
       return;
     }
+    if (!this.startVideoReady) return;
     if (this.hasValidSave()) {
       this.openDialog('confirm');
       return;
@@ -1045,7 +1097,6 @@ export class MainMenu {
   private async beginTransition(mode: StartMode, slotId = this.startSlotId): Promise<void> {
     if (this.transitionStarted) return;
     if (mode === 'new') this.primeStoryMedia();
-    else this.primeLevelTransitionMedia();
     this.transitionStarted = true;
     this.transitionFinishing = false;
     this.startVideoExitStarted = false;
@@ -1056,6 +1107,15 @@ export class MainMenu {
     this.setState('StartingGame');
     document.getElementById('cinematic-backdrop')?.classList.remove('is-menu-idle');
     this.callbacks.onBeginTransition(mode, slotId);
+    // Continue resumes an existing save. Skip the new-game studio clip so the
+    // loading screen appears as soon as a slot is chosen and the saved world
+    // can be restored without waiting for an unrelated cinematic download.
+    if (mode === 'continue') {
+      this.mainMenu.classList.add('is-leaving');
+      this.idleVideo.pause();
+      void this.finishTransition();
+      return;
+    }
     this.startVideo.currentTime = 0;
 
     try {
@@ -1489,8 +1549,19 @@ export class MainMenu {
             if (!this.storyOverlay || this.storyVoice !== voice || renderToken !== pageRenderToken) return;
             try {
               await voice.play();
+              // Chromium/Electron can leave play() pending while it buffers or
+              // waits for an audio device. Enter may advance the story during
+              // that wait, so cancel a late start after the promise settles.
+              // Otherwise skipped page narrations begin behind the next page
+              // and sound like a queue of repeated dialogue.
+              if (!this.storyOverlay || this.storyVoice !== voice || renderToken !== pageRenderToken) {
+                voice.pause();
+                voice.onended = null;
+                try { voice.currentTime = 0; } catch { /* A stale clip may not have metadata yet. */ }
+              }
             } catch (error) {
-              console.warn(`[Story] Narration page ${page + 1} could not start:`, error);
+              if (!this.storyOverlay || this.storyVoice !== voice || renderToken !== pageRenderToken) return;
+              console.warn(`[Story] Narration page ${index + 1} could not start:`, error);
               scheduleFallback();
             }
           })();
@@ -1665,7 +1736,7 @@ export class MainMenu {
   private refreshContinueButton(): void {
     const canContinue = this.hasValidSave();
     const canStart = this.startVideoReady;
-    this.continueButton.disabled = !canContinue || !canStart;
+    this.continueButton.disabled = !canContinue;
     this.newGameButton.disabled = !canStart;
     const loadingStatus = document.getElementById('menu-loading-status');
     if (loadingStatus) {

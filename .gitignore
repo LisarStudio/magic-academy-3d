@@ -13,7 +13,11 @@ node_modules
 dist
 dist-desktop
 dist-*/
-release/windows
+# Locally generated installers and historical build snapshots are artifacts,
+# not source inputs. Keep every release version out of source commits.
+release/
+# Local Chromium IndexedDB LevelDB shard created by smoke testing.
+/000010.ldb
 release/windows-*/
 dist-ssr
 *.local

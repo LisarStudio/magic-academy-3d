@@ -9,7 +9,10 @@ import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
 const root = path.resolve('public/assets/characters');
 const animations = [
   ['wukong/Reaction.fbx', 'wukong/reaction.json'],
-  ['wukong/wukong_kick.fbx', 'wukong/kick.json'],
+  // Keep the original dedicated no-weapon kick authored for Wukong. The
+  // alternate wukong_kick export produced the awkward floating two-leg pose.
+  ['Wukong_no_wood_kik.fbx', 'wukong/kick.json'],
+  ['wukong/atack_jump.fbx', 'wukong/atack-jump.json'],
   ['wukong_no_wood_double_jumpFront Flip.fbx', 'wukong/double-jump.json'],
   ['wukong/wukong_falling_air.fbx', 'wukong/fall.json'],
   ['Idle.fbx', 'wukong/idle-armed.json'],
@@ -22,7 +25,7 @@ const animations = [
   ['wukong/Swing To Land2.fbx', 'wukong/swing-to-land2.json'],
 ];
 const loader = new FBXLoader();
-const retargetedOutputs = new Set(['wukong/kick.json', 'wukong/double-jump.json']);
+const retargetedOutputs = new Set(['wukong/kick.json', 'wukong/atack-jump.json', 'wukong/double-jump.json']);
 const outputRoot = process.env.WUKONG_ANIMATION_OUTPUT_ROOT
   ? path.resolve(process.env.WUKONG_ANIMATION_OUTPUT_ROOT)
   : root;

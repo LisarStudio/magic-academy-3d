@@ -56,6 +56,7 @@ export class Game {
   private gameplayPrepared = false;
   private gameplayPreparation: Promise<void> | null = null;
   private firstGameplayWorldAssetsPreparation: Promise<void> | null = null;
+  private staffVisualWarmup: Promise<void> | null = null;
   private startupPrefetchStarted = false;
   private grassStreamingScheduled = false;
   private deferredAnimationStreamingScheduled = false;
@@ -91,6 +92,7 @@ export class Game {
   private pauseProgressTransitionActive = false;
   private exitBridgePromptActive = false;
   private exitCinematicActive = false;
+  private keyLevelExitActive = false;
   private progressionKeyIds = new Set<string>();
   private completedLevelIds = new Set<string>();
   private level1ToLevel2StorySeen = false;
@@ -213,7 +215,9 @@ export class Game {
         // the story; if a player skips it, keep them streaming in the
         // background instead of trapping the player on the loading card.
         await prepareStartupHandoff(
-          () => this.ensureGameplayPrepared(),
+          async () => {
+            await this.ensureGameplayPrepared();
+          },
           () => this.prepareFirstGameplayWorldAssets(),
           (error) => console.error('[Game] Optional first-level scenery preparation failed:', error),
         );
@@ -279,53 +283,18 @@ export class Game {
 
   public async start(): Promise<void> {
     console.log('[Game] Initializing 3D Magic Academy Vertical Slice...');
-    this.mainMenu.setStartupLoadingStatus('Preparando la música y el primer cuadro de la introducción…');
-    const musicPreparation = this.audioManager.prepareMusic().then(() => true, (error: unknown) => {
-      console.warn('[Game] Could not prepare Wukong music before the intro:', error);
-      return false;
-    });
-    const introVideoPreparation = this.mainMenu.prepareIntroVideo().then(() => true, (error: unknown) => {
-      console.error('[Game] Intro video could not be decoded:', error);
-      return false;
-    });
-
-    // Start drawing and launch the cinematic as soon as its own media is ready.
-    // Waiting for all gameplay clips, the level and shader compilation here
-    // previously kept the blue backdrop onscreen during the whole preparation.
+    // Show Lisar Studio's muted ident immediately; do not gate it on music,
+    // intro buffering, or a mobile-only "Comenzar" interaction. Prepare audio
+    // and the following cinematic in parallel, behind the ident itself.
     this.lastFrameTime = performance.now();
     this.scheduleLoopFrame();
-    const mobileMedia = window.matchMedia('(pointer: coarse)').matches || navigator.maxTouchPoints > 0;
-    if (mobileMedia) {
-      // iOS/Safari may ignore preload=auto until a tap. Waiting for loadeddata
-      // before offering a button deadlocks the very gesture that starts loading.
-      this.mainMenu.showMobileIntroGate();
-      void Promise.all([musicPreparation, introVideoPreparation]).then(([musicReady, videoReady]) => {
-        if (musicReady && videoReady) {
-          const status = document.getElementById('loading-status');
-          if (status) status.textContent = 'La música y la introducción están listas. Toca Comenzar.';
-          const percent = document.getElementById('loading-percent');
-          if (percent) percent.textContent = 'Listo';
-          const progress = document.getElementById('loading-progress');
-          if (progress) {
-            progress.classList.remove('loading-progress-indeterminate');
-            progress.style.width = '100%';
-          }
-        }
-      });
-      return;
-    }
-    const [musicReady, videoReady] = await Promise.all([musicPreparation, introVideoPreparation]);
-    if (musicReady && videoReady) {
-      // Present the intro's first frame before the heavier model and animation
-      // downloads start. On cold Chrome sessions those FBX requests could starve
-      // the 16 MB intro video while every resource competed for network capacity.
-      await this.mainMenu.playIntro();
-    } else {
-      const message = !videoReady
-        ? 'No se pudo preparar el vídeo de intro. Comprueba la conexión y vuelve a intentarlo.'
-        : 'No se pudo preparar la música de la aventura. Comprueba la conexión y vuelve a intentarlo.';
-      this.mainMenu.showLoadingError(message, () => void this.retryIntroMedia());
-    }
+    void this.audioManager.prepareMusic().catch((error: unknown) => {
+      console.warn('[Game] Music preparation continues after the studio ident:', error);
+    });
+    void this.mainMenu.prepareIntroVideo().catch((error: unknown) => {
+      console.error('[Game] Intro video preparation failed:', error);
+    });
+    void this.mainMenu.playIntro();
 
     // The first-level scene is prefetched during menu idle time, then kept warm
     // under the start cinematic and story if preparation is still in progress.
@@ -693,6 +662,21 @@ export class Game {
     return this.gameplayPreparation!;
   }
 
+  private prepareStaffVisualWarmup(): Promise<void> {
+    if (this.staffVisualWarmup) return this.staffVisualWarmup;
+    const player = this.player;
+    if (!player) return Promise.resolve();
+    const renderer = this.sceneManager.renderer;
+    this.staffVisualWarmup = (async () => {
+      player.prewarmStaffTextures(renderer);
+      await player.prewarmStaffShaders(renderer, this.sceneManager.camera, this.sceneManager.scene);
+    })().catch((error: unknown) => {
+      console.warn('[StaffPerf] Staff warmup failed; the chest interaction remains available.', error);
+      this.staffVisualWarmup = null;
+    });
+    return this.staffVisualWarmup;
+  }
+
   /** Warm the essential opening environment while the intro still masks the world. */
   private prepareFirstGameplayWorldAssets(): Promise<void> {
     if (this.firstGameplayWorldAssetsPreparation) return this.firstGameplayWorldAssetsPreparation;
@@ -710,15 +694,7 @@ export class Game {
       // The staff GLB is already loaded with the player. Upload its small set
       // of shared textures behind the story veil instead of on the first chest
       // render, which otherwise caused a long visible hitch on some GPUs.
-      this.player?.prewarmStaffTextures(this.sceneManager.renderer);
-      // Texture upload does not compile the staff's material programs. Compile
-      // the presentation prop behind the intro as well so pressing E never
-      // triggers a first-use shader compilation pause beside the chest.
-      await this.player?.prewarmStaffShaders(
-        this.sceneManager.renderer,
-        this.sceneManager.camera,
-        this.sceneManager.scene
-      );
+      await this.prepareStaffVisualWarmup();
       // Prime the exact first new-game camera pose and nearby gameplay
       // materials behind the story. The live camera is still at the menu/story
       // framing here; warming that view left the temple-overview meshes cold,
@@ -1313,6 +1289,38 @@ export class Game {
     void this.mainMenu.returnToMainMenu();
   }
 
+  /** Camera framing used by the compact all-keys choice. */
+  public setKeysRewardCloseup(active: boolean): void {
+    this.cameraController?.setRewardCloseup(active);
+  }
+
+  /** Save the current exploration and open the campaign level selector. */
+  public async openLevelSelectorFromGameplay(): Promise<void> {
+    if (this.keyLevelExitActive || this.gameOverActive) return;
+    this.keyLevelExitActive = true;
+    this.inputManager.resetInputs();
+    this.inputManager.setGameplayMouseLookEnabled(false);
+    this.inputManager.exitPointerLock();
+    this.player.isControlsLocked = this.player.isMovementLocked = true;
+    this.player.velocity.set(0, 0, 0);
+    this.hud.hideDialogue();
+    this.player.forceIdle();
+    try {
+      await this.hud.fadeScreenOut(300);
+      this.saveGameNow(false);
+      await this.mainMenu.returnToMainMenu(false);
+      this.mainMenu.showLevelSelector(true);
+      await this.hud.fadeScreenIn(350);
+      this.keyLevelExitActive = false;
+    } catch (error) {
+      console.error('[Progression] Could not open the level selector from gameplay.', error);
+      this.player.isControlsLocked = this.player.isMovementLocked = false;
+      this.inputManager.setGameplayMouseLookEnabled(true);
+      this.keyLevelExitActive = false;
+      await this.hud.fadeScreenIn(250);
+    }
+  }
+
   public showStartupError(error: unknown): void {
     console.error('[Game] Startup failed:', error);
     this.mainMenu.showLoadingError('No se pudo preparar la aventura. Comprueba los recursos y vuelve a intentarlo.');
@@ -1450,7 +1458,11 @@ export class Game {
   }
 
   private confirmGameplayFrame(): void {
-    if (this.sceneManager.renderer.info.render.calls > 0) this.firstGameplayFrameWaiter?.();
+    const worldFloorReady = this.level01?.isGameplayWorldVisible() === true;
+    const playerInScene = !!this.player?.mesh.visible && this.player.mesh.parent === this.sceneManager.scene;
+    if (this.sceneManager.renderer.info.render.calls > 0 && worldFloorReady && playerInScene) {
+      this.firstGameplayFrameWaiter?.();
+    }
   }
 
   /**
@@ -1850,9 +1862,44 @@ export class Game {
     const unlocked = highestUnlockedLevel(this.progressionKeyIds.size);
     if (unlocked > previousUnlocked) {
       this.pendingLevelUnlocks.add(unlocked);
-      this.mainMenu.showLevelUnlocked(unlocked, this.progressionKeyIds.size);
+      this.showProgressionUnlockChoice(unlocked, this.progressionKeyIds.size);
       this.saveGameNow(false);
     }
+  }
+
+  /** Present the compact level-exit choice as soon as a key threshold unlocks a level. */
+  private showProgressionUnlockChoice(level: number, keyCount: number): void {
+    this.inputManager.resetInputs();
+    this.player.isControlsLocked = true;
+    this.player.isMovementLocked = true;
+    this.player.velocity.set(0, 0, 0);
+    this.player.forceIdle();
+    this.hud.showDialogueChoices(
+      `NIVEL ${level} DESBLOQUEADO`,
+      `Reuniste ${keyCount} llaves celestiales. El portal ya está disponible. ¿Qué quieres hacer?`,
+      [
+        { label: 'Continuar explorando', value: 'accept' },
+        { label: 'Ir a selección de nivel', value: 'decline' },
+      ],
+      (choice) => {
+        if (choice === 'decline') {
+          void this.openLevelSelectorFromGameplay();
+          return;
+        }
+        this.player.isControlsLocked = false;
+        this.player.isMovementLocked = false;
+        this.player.forceIdle();
+        this.saveGameNow(false);
+      },
+      {
+        placement: 'bottom',
+        type: level === 2 ? 'level-2-unlock' : 'level-exit',
+        cameraBehavior: {
+          onOpen: () => this.setKeysRewardCloseup(true),
+          onClose: () => this.setKeysRewardCloseup(false),
+        },
+      },
+    );
   }
 
   public consumeLevelUnlockAnimation(level: number): boolean {

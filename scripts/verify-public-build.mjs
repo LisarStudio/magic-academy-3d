@@ -18,6 +18,15 @@ const bundledFiles = [...html.matchAll(/(?:src|href)="([^"]+\.(?:js|css)(?:\?[^"
 if (!bundledFiles.some((path) => path.endsWith('.js'))) throw new Error('No hashed JavaScript entry was found in dist/index.html.');
 if (!bundledFiles.some((path) => path.endsWith('.css'))) throw new Error('No hashed stylesheet was found in dist/index.html.');
 for (const path of bundledFiles) await access(join(root, path.slice(basePath.length)));
+if (!html.includes('id="studio-intro-video"')) throw new Error('The Lisar Studio intro video element is missing from the built HTML.');
+if (!html.includes(`src="./assets/cinematics/lisar-studio-startup.mp4?v=${manifest.version}" autoplay muted playsinline preload="auto"`)) {
+  throw new Error('The Lisar Studio intro is not configured for immediate muted autoplay in the built HTML.');
+}
+const entryJs = bundledFiles.find((path) => path.endsWith('.js'));
+const entrySource = await readFile(join(root, entryJs.slice(basePath.length)), 'utf8');
+for (const marker of ['Wukong_NoWood_DoubleJump']) {
+  if (!entrySource.includes(marker)) throw new Error(`The built JavaScript entry is missing ${marker}.`);
+}
 
 const missionAssets = ['silvio', 'loki'].map((name) => `assets/npc/twin-cats/${name}.glb`);
 missionAssets.push('assets/npc/twin-cats/hud-silvio-loki.png');
@@ -54,6 +63,7 @@ const compactAnimationAssets = [
   'assets/characters/wukong/staff-attack.json',
   'assets/characters/wukong/reaction.json',
   'assets/characters/wukong/kick.json',
+  'assets/characters/wukong/atack-jump.json',
   'assets/characters/wukong/double-jump.json',
   'assets/characters/wukong/fall.json',
   'assets/characters/wukong/take-item.json',
@@ -82,6 +92,7 @@ const pauseAndSkyAssets = [
 for (const path of [
   'assets/characters/wukong_2.0_rigged.glb',
   'assets/cinematics/optimized/wukong-intro-desktop.mp4',
+  'assets/cinematics/lisar-studio-startup.mp4',
   'assets/ui/wukong-loading-background-4s.mp4',
   'assets/collectibles/teara-wukong-vida.glb',
   'assets/environment/wukong-chinese-temple-lod.bin',
@@ -92,6 +103,7 @@ for (const path of [
   'assets/ui/hud-boss-imperial.png',
   'assets/ui/boss_nezha-x_hud.png',
   'assets/ui/boss_nezha-x_hud-transparent.png',
+  'assets/ui/Wukong_Tarjeta_Nivel_2.png',
   'assets/music/Silvio_OST.mp3',
   'assets/music/crab-boss-theme.mp3',
   'assets/save-slots/empty-game.glb',

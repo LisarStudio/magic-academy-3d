@@ -26,8 +26,13 @@ assert.match(level, /public restoreCryptPresence\(savedInside\?: boolean\): void
   'level exposes an explicit crypt restore step');
 assert.match(level, /savedInside === false \? false : positionIsInsideCrypt/,
   'a stale true room flag cannot restore an unrelated surface position underground');
-assert.match(level, /public isPlayerInsideCuriosityCrypt\(\): boolean \{[\s\S]*isInsideCuriosityCrypt && isPositionInsideCryptSaveBounds/,
-  'a save records crypt presence only when Wukong is physically inside the chamber');
+assert.match(level, /public isPlayerInsideCuriosityCrypt\(\): boolean \{[\s\S]*return this\.isInsideCuriosityCrypt &&[\s\S]*Math\.abs\(position\.x - this\.curiosityCryptRoomEntry\.x\)[\s\S]*Math\.abs\(position\.z - this\.curiosityCryptRoomEntry\.z\)/,
+  'airborne height must not switch the active crypt ground resolver to outdoor terrain');
+const gameplayBounds = level.slice(level.indexOf('public isPlayerInsideCuriosityCrypt'), level.indexOf('private getCuriosityCryptExteriorLandingPosition'));
+assert.doesNotMatch(gameplayBounds, /position\.y|isPositionInsideCryptSaveBounds/,
+  'the gameplay room check must not treat a high jump as leaving the crypt');
+assert.match(level, /player\.mesh\.position\.copy\(this\.getCuriosityCryptExteriorLandingPosition\(\)\);[\s\S]{0,180}this\.isInsideCuriosityCrypt = false;[\s\S]{0,100}this\.restoreExteriorGroundVisibility\(\)/,
+  'the real crypt exit must restore the outdoor terrain and grass sectors before fade-in');
 const roomCenter = { x: -22.25, z: -40 };
 assert.equal(isPositionInsideCryptSaveBounds({ x: -22.25, y: -5.9, z: -40 }, roomCenter, -5.9), true,
   'a valid chamber position remains inside on Continue');
@@ -42,4 +47,4 @@ assert.match(level, /worldTerrainMesh\.visible = !this\.isInsideCuriosityCrypt/,
 assert.match(level, /grassSectors\.forEach\(\(sector\) => \{ sector\.visible = !this\.isInsideCuriosityCrypt; \}\)/,
   'restore also hides outdoor grass underground');
 
-console.log(JSON.stringify({ result: 'PASS', checks: 12 }));
+console.log(JSON.stringify({ result: 'PASS', checks: 14, cryptJumpKeepsInteriorGround: true, exitRestoresTerrainAndGrass: true }));

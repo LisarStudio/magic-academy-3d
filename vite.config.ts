@@ -54,7 +54,9 @@ export default defineConfig(({ mode }) => ({
   },
   plugins: [{
     name: 'wukong-build-manifest',
-    apply: 'build',
+    transformIndexHtml(html) {
+      return html.replaceAll('__WUKONG_RELEASE_VERSION__', version);
+    },
     generateBundle() {
       this.emitFile({ type: 'asset', fileName: 'version.json', source: JSON.stringify(buildManifest, null, 2) + '\n' });
     },

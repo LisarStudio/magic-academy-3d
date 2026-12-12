@@ -244,6 +244,7 @@ export class AssetManager {
       // track-only clips avoid the multi-megabyte FBX parse while ensuring the
       // kick and staff attack never depend on the optional paused-game loader.
       this.loadStartupClipData('assets/characters/wukong/kick.json', 'Wukong_NoWood_Kick', targetRoot),
+      this.loadStartupClipData('assets/characters/wukong/atack-jump.json', 'Atack_Jump', targetRoot),
       this.loadStartupClipData('assets/characters/wukong/staff-attack.json', 'atack_wood', targetRoot),
       // Prepare the remaining playable one-shots while the opening story is
       // on screen. Their compact JSON tracks are small; waiting for a later

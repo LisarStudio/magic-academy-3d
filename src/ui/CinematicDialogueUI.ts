@@ -12,7 +12,7 @@ export interface CinematicDialogueOptions {
   portraitUrl?: string;
   portraitAlt?: string;
   placement?: DialoguePlacement;
-  type?: 'npc' | 'mission' | 'cinematic' | 'boss' | 'reward' | 'narrative';
+  type?: 'npc' | 'mission' | 'cinematic' | 'boss' | 'reward' | 'narrative' | 'level-exit' | 'level-2-unlock';
   cameraBehavior?: { onOpen?: () => void; onClose?: () => void };
   onAfterDialogue?: () => void;
   /** Normalized viewport points for the speaker, player, boss, or camera focus. */
@@ -76,6 +76,12 @@ export class CinematicDialogueUI {
       delete this.panel.dataset.dialogueSkin;
       this.panel.style.removeProperty('--dialogue-artwork');
     }
+    if (options.type === 'level-2-unlock') {
+      const base = import.meta.env.BASE_URL;
+      this.panel.style.setProperty('--level-unlock-artwork', `url("${base}assets/ui/Wukong_Tarjeta_Nivel_2.png?v=0.0.147")`);
+    } else {
+      this.panel.style.removeProperty('--level-unlock-artwork');
+    }
     // The provided artwork already includes its exact speaker heading. Keep a
     // matching accessible label in the existing live dialogue markup.
     this.speaker.textContent = skin === 'silvio-loki' ? 'Silvio y Loki'
@@ -105,6 +111,7 @@ export class CinematicDialogueUI {
     this.panel.removeAttribute('data-type');
     delete this.panel.dataset.dialogueSkin;
     this.panel.style.removeProperty('--dialogue-artwork');
+    this.panel.style.removeProperty('--level-unlock-artwork');
     this.currentOptions.cameraBehavior?.onClose?.();
     this.currentOptions.onAfterDialogue?.();
     this.currentOptions = {};
@@ -133,7 +140,10 @@ export class CinematicDialogueUI {
     const panelHeight = this.panel.getBoundingClientRect().height || 190;
     const margin = (window.innerWidth <= 700 ? 12 : 18);
     const safeTop = this.readSafeInset('top') + margin;
-    const safeBottom = this.readSafeInset('bottom') + (window.innerWidth <= 700 ? 12 : 20);
+    const levelCard = this.currentOptions.type === 'level-2-unlock';
+    const safeBottom = this.readSafeInset('bottom') + (levelCard
+      ? Math.round(viewportHeight * 0.12)
+      : window.innerWidth <= 700 ? 12 : 20);
     const top = requested === 'auto' && this.resolvedRect
       ? this.resolvedRect.top
       : selected === 'top' ? safeTop : Math.max(safeTop, viewportHeight - panelHeight - safeBottom);

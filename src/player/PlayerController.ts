@@ -6,6 +6,7 @@ import { WandEffect } from '../spells/WandEffect';
 import { StaffFactory } from './StaffFactory';
 import { AttackAuraEffect } from './AttackAuraEffect';
 import { type WeaponType, WEAPON_DEFINITIONS } from './WeaponConfig';
+import { attachStaffBackSocket, captureStaffBackRestPose, type StaffBackRestPose } from './StaffBackSocket';
 
 export const PLAYER_NAME = 'LISAR';
 
@@ -217,6 +218,9 @@ export class PlayerController {
   public staffHandMesh: THREE.Group | null = null;
   private staffModelTemplate: THREE.Group | null = null;
   private staffPickupProp: THREE.Group | null = null;
+  private staffBackSocket: THREE.Group | null = null;
+  private staffBackBone: THREE.Object3D | null = null;
+  private staffBackRestPose: StaffBackRestPose | null = null;
 
   private createStaffVisual(name: string, scale: number): THREE.Group {
     const mount = new THREE.Group();
@@ -311,6 +315,8 @@ export class PlayerController {
     backStaff.position.set(0, 0, 0);
     backStaff.rotation.set(0, 0, 0);
     backSocket.add(backStaff);
+    this.staffBackSocket = backSocket;
+    this.staffBackBone = backBone;
 
     this.mesh.updateMatrixWorld(true);
     const parentScale = new THREE.Vector3();
@@ -338,6 +344,11 @@ export class PlayerController {
       socketInPlayerSpace.decompose(backSocket.position, backSocket.quaternion, backSocket.scale);
       backSocket.updateMatrix();
     }
+    // Keep the authored back mount as the canonical pose. Reparenting it to
+    // the torso for an aerial roll preserves its world transform, so attaching
+    // it back later must restore these local values instead of preserving the
+    // transformed in-air pose (which drifts the staff off Wukong's back).
+    this.staffBackRestPose = captureStaffBackRestPose(backSocket);
 
     // 4. Create Staff Hand Mesh (firmly gripped in right hand for attacking)
     const handStaff = this.createStaffVisual('staff_in_hand', 0.82);
@@ -378,6 +389,14 @@ export class PlayerController {
     if (this.wandEffect && this.wandEffect.wandMesh) {
       this.wandEffect.wandMesh.visible = false;
     }
+  }
+
+  /** Keep the back-mounted staff linked to the torso only for the full aerial roll. */
+  private setStaffBackFollowTorso(active: boolean): void {
+    const socket = this.staffBackSocket;
+    const parent = active ? this.staffBackBone : this.mesh;
+    if (!socket || !parent) return;
+    attachStaffBackSocket(socket, parent, active ? null : this.staffBackRestPose);
   }
 
   /** Clone the already-built staff geometry/materials for chest presentation. */
@@ -833,21 +852,14 @@ export class PlayerController {
       if (!this.animationController.isArmed) {
         this.animationController.setArmed(true);
       }
-      // Keep the carried weapon on the back while Wukong is moving. A touch
-      // attack can remain held while the other thumb moves the stick; showing
-      // the hand socket in that case makes the staff look permanently carried
-      // in front of his torso. Releasing the charge still switches to the hand
-      // for the actual swing below.
-      const locomotionInputActive = input.moveForward || input.moveBackward || input.moveLeft || input.moveRight ||
-        Math.hypot(input.touchAnalogX, input.touchAnalogZ) > 0.15 ||
-        Math.hypot(this.velocity.x, this.velocity.z) > 0.5;
-      // The hand socket is only for the actual staff swing. Showing it while
-      // charging (or while mobile touch inputs overlap) leaves the staff
-      // upright in front of Wukong like in the reported screenshot. Keep the
-      // equipped staff on the back for idle, charge, and locomotion poses.
-      const staffActionOwnsHand = !locomotionInputActive && (
-        (this.isAttacking && this.animationController.isStaffSwingPlaying())
-      );
+      // Once a real swing starts, the staff belongs in Wukong's hand even if
+      // movement input is active. Hiding it during locomotion made moving
+      // attacks play empty-handed while the weapon appeared on his back.
+      // The animation controller is authoritative for the swing window. The
+      // attack flag can be cleared early by movement/mobile input recovery;
+      // coupling the socket to it made the staff snap back to Wukong's back
+      // while the staff-hit animation was still playing.
+      const staffActionOwnsHand = this.animationController.isStaffSwingPlaying();
       if (this.staffHandActive && staffActionOwnsHand) {
         if (this.staffBackMesh && this.staffBackMesh.visible) this.staffBackMesh.visible = false;
         if (this.staffHandMesh && !this.staffHandMesh.visible) this.staffHandMesh.visible = true;
@@ -985,6 +997,13 @@ export class PlayerController {
       this.velocity.y += (descendingAfterDoubleJump ? DOUBLE_JUMP_DESCENT_GRAVITY : this.gravity) * delta;
     }
 
+    // Keep the second-jump somersault looping through the full airtime, then
+    // release it on the exact frame ground support is reacquired.
+    if (this.isGrounded) {
+      this.animationController.finishDoubleJump();
+      this.setStaffBackFollowTorso(false);
+    }
+
     // Buffer a fresh jump edge so a press just before landing is honored, and
     // retain a short coyote window when walking off a ledge.
     if (!input.onJumpPress) {
@@ -1010,8 +1029,10 @@ export class PlayerController {
           this.airApexY = this.mesh.position.y;
           this.jumpCount = 2;
           this.jumpBufferRemaining = 0;
-          if (this.hasStaff) this.animationController.playState('Jump', 0.08);
-          else this.animationController.playDoubleJump();
+          // The authored somersault loops until the landing resolver above
+          // reacquires the floor, so the roll remains visible throughout flight.
+          this.setStaffBackFollowTorso(true);
+          this.animationController.playDoubleJump();
           if (audioManager) audioManager.playJumpGrunt();
       }
     }
@@ -1587,6 +1608,10 @@ export class PlayerController {
   public attachStaffToBack(): void {
     this.staffHandActive = false;
     if (!this.hasStaff) return;
+    // Aerial double-jump temporarily reparents the back socket to the torso
+    // bone. Weapon pickup/equip can happen after an interrupted jump state;
+    // always restore the authored back mount before showing the staff again.
+    this.setStaffBackFollowTorso(false);
     this.attackAura.stop();
     if (this.staffHandMesh) this.staffHandMesh.visible = false;
     if (this.staffBackMesh) {

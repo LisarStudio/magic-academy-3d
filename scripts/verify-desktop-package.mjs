@@ -18,8 +18,15 @@ try { await access(portablePath); portable = await stat(portablePath); } catch {
 const files = new Set(listPackage(asarPath).map((path) => path.replaceAll('\\', '/').replace(/^\//, '')));
 const bundledPackage = JSON.parse(extractFile(asarPath, 'package.json').toString('utf8'));
 const bundledVersion = JSON.parse(extractFile(asarPath, 'dist-desktop/version.json').toString('utf8'));
+const bundledHtml = extractFile(asarPath, 'dist-desktop/index.html').toString('utf8');
 if (bundledPackage.version !== bundledVersion.version) {
   throw new Error(`Packaged app version ${bundledPackage.version} differs from its desktop build ${bundledVersion.version}.`);
+}
+if (!bundledHtml.includes(`src="./assets/cinematics/lisar-studio-startup.mp4?v=${bundledVersion.version}" autoplay muted playsinline preload="auto"`)) {
+  throw new Error('Packaged desktop HTML does not start the Lisar Studio ident immediately.');
+}
+if (!bundledHtml.includes('id="loading-panel" class="loading-panel hidden"')) {
+  throw new Error('Packaged desktop HTML still shows the startup preparation card.');
 }
 const requiredAssets = [
   ...Array.from({ length: 10 }, (_, index) => `dist-desktop/assets/ui/level_${index + 1}_card.png`),
@@ -27,6 +34,7 @@ const requiredAssets = [
   'dist-desktop/assets/music/crab-boss-theme.mp3',
   'dist-desktop/assets/story/history_ost.mp3',
   'dist-desktop/assets/ui/wukong-loading-background-4s.mp4',
+  'dist-desktop/assets/cinematics/lisar-studio-startup.mp4',
   ...Array.from({ length: 6 }, (_, index) => [
     `dist-desktop/assets/story/pagina${index + 1}.png`,
     `dist-desktop/assets/story/pagina${index + 1}.mp3`,
@@ -41,7 +49,7 @@ const requiredAssets = [
   'dist-desktop/assets/environment/chinese-pavilion-lod.bin',
   ...[
     'idle-unarmed', 'run-unarmed', 'jump-unarmed', 'idle-armed', 'staff-attack',
-    'reaction', 'kick', 'double-jump', 'fall', 'take-item', 'continue',
+    'reaction', 'kick', 'atack-jump', 'double-jump', 'fall', 'take-item', 'continue',
     'hard-landing', 'dodge-back', 'swing-to-land', 'swing-to-land2',
   ].map((name) => `dist-desktop/assets/characters/wukong/${name}.json`),
 ];

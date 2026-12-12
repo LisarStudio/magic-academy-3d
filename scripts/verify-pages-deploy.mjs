@@ -24,6 +24,7 @@ for (const letter of ['w', 'u', 'k', 'o', 'n', 'g']) {
 }
 const criticalAssets = [
   'assets/characters/wukong_2.0_rigged.glb',
+  'assets/cinematics/lisar-studio-startup.mp4',
   'assets/cinematics/optimized/wukong-intro-desktop.mp4',
   'assets/collectibles/teara-wukong-vida.glb',
   'assets/enemies/boss-crab.glb',
@@ -36,6 +37,7 @@ const criticalAssets = [
   'assets/save-slots/saved-game.glb',
   'assets/environment/wukong-chinese-high-house-lod.glb',
   'assets/characters/wukong/run-unarmed.json',
+  'assets/characters/wukong/atack-jump.json',
   'assets/ui/wukong-loading-background-4s.mp4',
   'assets/story/history_ost.mp3',
   ...Array.from({ length: 10 }, (_, index) => `assets/ui/level_${index + 1}_card.png`),
@@ -66,7 +68,12 @@ for (let attempt = 1; attempt <= maxAttempts; attempt++) {
             .map((match) => new URL(match[1], site));
           const js = bundles.find((asset) => asset.pathname.endsWith('.js'));
           const css = bundles.find((asset) => asset.pathname.endsWith('.css'));
-          if (!js || !css) {
+          const expectedVersionRegex = expectedVersion.replaceAll('.', '\\.');
+          const studioIntroStartsImmediately = new RegExp(`<video id="studio-intro-video"[^>]*src="\\./assets/cinematics/lisar-studio-startup\\.mp4\\?v=${expectedVersionRegex}"[^>]*autoplay muted playsinline preload="auto"`).test(html);
+          const preparationPanelStartsHidden = html.includes('id="loading-panel" class="loading-panel hidden"');
+          if (!studioIntroStartsImmediately || !preparationPanelStartsHidden) {
+            lastFailure = 'Published HTML is missing the immediate studio intro or still exposes the startup preparation panel.';
+          } else if (!js || !css) {
             lastFailure = 'Published HTML is missing a JavaScript or CSS bundle.';
           } else {
             const checks = await Promise.all([

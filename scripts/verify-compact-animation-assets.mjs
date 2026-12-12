@@ -4,7 +4,7 @@ import * as THREE from 'three';
 
 const animationFiles = [
   'idle-unarmed.json', 'run-unarmed.json', 'jump-unarmed.json',
-  'reaction.json', 'kick.json', 'double-jump.json', 'fall.json',
+  'reaction.json', 'kick.json', 'atack-jump.json', 'double-jump.json', 'fall.json',
   'idle-armed.json', 'staff-attack.json', 'take-item.json',
   'continue.json', 'hard-landing.json', 'dodge-back.json',
   'swing-to-land.json', 'swing-to-land2.json',

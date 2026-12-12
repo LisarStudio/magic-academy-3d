@@ -20,6 +20,9 @@ export class CameraController {
   private currentPosition = new THREE.Vector3();
   private currentLookAt   = new THREE.Vector3();
   private currentDistance = 5.5;
+  private rewardCloseup = false;
+  private rewardCloseupBlend = 0;
+  private rewardReturnYaw = 0;
   private overviewRemaining = 0;
   private readonly overviewDuration = 4.2;
   private scriptedPan: { fromYaw: number; toYaw: number; fromPitch: number; toPitch: number; elapsed: number; duration: number } | null = null;
@@ -75,6 +78,12 @@ export class CameraController {
       this.currentLookAt.y += this.heightOffset;
       this.updatePosition(1.0);
     }
+  }
+
+  /** Ease into a closer, waist-up reward framing while the player is choosing. */
+  public setRewardCloseup(active: boolean): void {
+    if (active && !this.rewardCloseup) this.rewardReturnYaw = this.yaw;
+    this.rewardCloseup = active;
   }
 
   public snapBehindTarget(showTempleOverview = false): void {
@@ -244,7 +253,7 @@ export class CameraController {
     // requiring movement (the old behavior) left the camera stuck indefinitely.
     // Desktop keeps its familiar behavior: follow behind only while moving.
     const shouldTouchRecenter = this.touchFirstInput &&
-      !this.scriptedPan && this.overviewRemaining <= 0 &&
+      !this.scriptedPan && !this.rewardCloseup && this.overviewRemaining <= 0 &&
       this.idleTimer > this.TOUCH_RECENTER_DELAY;
     const shouldDesktopRecenter = !this.touchFirstInput &&
       this.idleTimer > this.RECENTER_DELAY && isMoving;
@@ -282,8 +291,22 @@ export class CameraController {
   private updatePosition(delta: number): void {
     if (!this.target) return;
 
+    this.rewardCloseupBlend = THREE.MathUtils.damp(this.rewardCloseupBlend, this.rewardCloseup ? 1 : 0, 1.9, delta);
+    if (Math.abs(this.rewardCloseupBlend - (this.rewardCloseup ? 1 : 0)) < 0.002) {
+      this.rewardCloseupBlend = this.rewardCloseup ? 1 : 0;
+    }
+
+    // Turn into a front-facing reward shot, then restore the prior camera yaw.
+    if (this.rewardCloseup || this.rewardCloseupBlend > 0.001) {
+      const desiredYaw = this.rewardCloseup ? this.target.rotation.y : this.rewardReturnYaw;
+      let yawDelta = desiredYaw - this.yaw;
+      while (yawDelta < -Math.PI) yawDelta += Math.PI * 2;
+      while (yawDelta > Math.PI) yawDelta -= Math.PI * 2;
+      this.yaw += yawDelta * (1 - Math.exp(-2.0 * delta));
+    }
+
     CameraController.TEMP_FOCUS.copy(this.target.position);
-    CameraController.TEMP_FOCUS.y += this.heightOffset;
+    CameraController.TEMP_FOCUS.y += THREE.MathUtils.lerp(this.heightOffset, 1.22, this.rewardCloseupBlend);
 
     // Smooth position tracking
     const lerpSpeed = Math.min(1.0, delta * 18.0);
@@ -307,7 +330,10 @@ export class CameraController {
       this.sprintEffectElement.style.opacity = (0.2 * this.sprintIntensity * this.sprintIntensity).toFixed(3);
     }
 
-    const sprintDistance = this.distance * (1 - 0.06 * (normalGameplayCamera ? this.sprintIntensity : 0));
+    // A closer, narrower-lens shot lands around an American framing instead
+    // of leaving the character small in a wide gameplay view.
+    const framedDistance = THREE.MathUtils.lerp(this.distance, 2.65, this.rewardCloseupBlend);
+    const sprintDistance = framedDistance * (1 - 0.06 * (normalGameplayCamera ? this.sprintIntensity : 0));
     let targetDist = sprintDistance;
     if (this.collisionObjects.length > 0 || this.terrainHeightAt) {
       targetDist = this.getSafeBoomDistance(
@@ -319,12 +345,12 @@ export class CameraController {
     }
 
     const pushIn = targetDist < this.currentDistance;
-    if (pushIn) {
+    if (pushIn && this.rewardCloseupBlend < 0.02) {
       // Resolve obstruction immediately; smoothing inward can leave the camera
       // on the far side of a wall for several frames.
       this.currentDistance = targetDist;
     } else {
-      this.currentDistance = THREE.MathUtils.damp(this.currentDistance, targetDist, 8.0, delta);
+      this.currentDistance = THREE.MathUtils.damp(this.currentDistance, targetDist, this.rewardCloseupBlend > 0.02 ? 1.15 : 8.0, delta);
     }
 
     CameraController.TEMP_IDEAL.copy(this.currentLookAt).addScaledVector(CameraController.TEMP_DIR, this.currentDistance);
@@ -349,9 +375,10 @@ export class CameraController {
     }
 
     // ── Dynamic FOV (Only update matrix when FOV changes) ────────────────────
-    const targetFov = this.overviewRemaining > 0
+    const gameplayTargetFov = this.overviewRemaining > 0
       ? (window.innerWidth < window.innerHeight ? 70 : 64)
       : this.gameplayFov + (normalGameplayCamera ? 5 * this.sprintIntensity : 0);
+    const targetFov = THREE.MathUtils.lerp(gameplayTargetFov, 48, this.rewardCloseupBlend);
     if (Math.abs(this.camera.fov - targetFov) > 0.05) {
       this.camera.fov = THREE.MathUtils.damp(this.camera.fov, targetFov, 9.5, delta);
       this.camera.updateProjectionMatrix();
