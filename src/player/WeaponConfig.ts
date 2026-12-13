@@ -39,11 +39,11 @@ export const WEAPON_DEFINITIONS: Record<WeaponType, WeaponDefinition> = {
     backAttachment: {
       boneNameSubstrings: ['spine2', 'chest', 'upperchest'],
       fallbackBoneNames: ['spine1', 'spine'],
-      // Keep the shaft on the back-facing side of this rig (local -Z), running
-      // diagonally from the shoulder toward the opposite hip. Positive Z puts
-      // this GLB on the front of Wukong's torso.
-      position: new THREE.Vector3(0.04, -0.08, -0.24),
-      rotation: new THREE.Euler(0.04, -0.04, 1.26, 'XYZ')
+      // Restore the last established shoulder-to-opposite-hip pose from the
+      // original character setup. The newer offset pushed the staff too far
+      // behind the rig after pickup, making it appear displaced from Wukong.
+      position: new THREE.Vector3(0.00, 0.12, -0.115),
+      rotation: new THREE.Euler(0.06, -0.08, 0.68, 'XYZ')
     },
     handAttachment: {
       boneNameSubstrings: ['righthand'],
