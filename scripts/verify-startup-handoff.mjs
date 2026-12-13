@@ -98,9 +98,13 @@ assert.match(menuSource, /this\.continueButton\.disabled = !canContinue;/, 'Cont
 assert.match(menuSource, /loadingDeadline = this\.inGameLoadingShownAt \+ 1100/, 'keep the loading screen briefly visible on fast machines');
 assert.match(menuSource, /Loading media is decorative[\s\S]*never[\s\S]*wait on metadata, decoding, or the clip's end/, 'a ready Continue save must not wait for the decorative loading movie to finish');
 assert.match(menuSource, /minimumDisplayRemaining = loadingDeadline - performance\.now\(\)/, 'keep a brief loading-screen handoff on fast machines');
+const continueCallbackStart = gameSource.indexOf('onTransitionComplete: async (mode, slotId) =>');
+const continueCallbackEnd = gameSource.indexOf('onGameplayFrameReady:', continueCallbackStart);
+const continueCallback = gameSource.slice(continueCallbackStart, continueCallbackEnd);
+assert.match(continueCallback, /if \(mode === 'continue'\)[\s\S]*await this\.ensureGameplayPrepared\(\);[\s\S]*else \{[\s\S]*prepareStartupHandoff\([\s\S]*this\.prepareFirstGameplayWorldAssets\(\)/, 'Continue must reuse prepared essentials without starting a second opening-camera shader warmup during save restoration');
 const playerSource = await readFile(new URL('../src/player/PlayerController.ts', import.meta.url), 'utf8');
 assert.match(playerSource, /this\.staffBackRestPose = captureStaffBackRestPose\(backSocket\)/, 'capture the authored back mount before any temporary aerial reparenting');
-assert.match(weaponSource, /backAttachment:[\s\S]{0,500}position: new THREE\.Vector3\(0\.15, -0\.10, 0\.18\)[\s\S]*rotation: new THREE\.Euler\(0\.04, -0\.04, 0\.62, 'XYZ'\)/, 'keep the established rear-facing shoulder-to-hip staff mount');
+assert.match(weaponSource, /backAttachment:[\s\S]{0,500}position: new THREE\.Vector3\(0\.04, -0\.08, -0\.24\)[\s\S]*rotation: new THREE\.Euler\(0\.04, -0\.04, 1\.26, 'XYZ'\)/, 'keep the established back-facing shoulder-to-opposite-hip staff mount');
 assert.match(playerSource, /attachStaffBackSocket\(socket, parent, active \? null : this\.staffBackRestPose\)/, 'restore the original staff mount after the double-jump roll');
 assert.match(await readFile(new URL('../src/player/StaffBackSocket.ts', import.meta.url), 'utf8'), /if \(socket\.parent !== parent\) parent\.attach\(socket\)[\s\S]*socket\.position\.copy\(restPose\.position\)[\s\S]*socket\.quaternion\.copy\(restPose\.quaternion\)[\s\S]*socket\.scale\.copy\(restPose\.scale\)/, 'socket helper must restore the original position, orientation, and scale');
 assert.match(await readFile(new URL('./verify-staff-back-socket.mjs', import.meta.url), 'utf8'), /assert\.equal\(socket\.parent, torso[\s\S]*assert\.ok\(socket\.position\.distanceTo\(restPose\.position\)/, 'staff socket transform must be exercised with Three.js runtime assertions');

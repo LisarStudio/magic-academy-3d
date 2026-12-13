@@ -39,10 +39,11 @@ export const WEAPON_DEFINITIONS: Record<WeaponType, WeaponDefinition> = {
     backAttachment: {
       boneNameSubstrings: ['spine2', 'chest', 'upperchest'],
       fallbackBoneNames: ['spine1', 'spine'],
-      // On this rig positive Z is the back-facing side. Keep the last known-good
-      // shoulder-to-opposite-hip mount used before the recent socket regression.
-      position: new THREE.Vector3(0.15, -0.10, 0.18),
-      rotation: new THREE.Euler(0.04, -0.04, 0.62, 'XYZ')
+      // Keep the shaft on the back-facing side of this rig (local -Z), running
+      // diagonally from the shoulder toward the opposite hip. Positive Z puts
+      // this GLB on the front of Wukong's torso.
+      position: new THREE.Vector3(0.04, -0.08, -0.24),
+      rotation: new THREE.Euler(0.04, -0.04, 1.26, 'XYZ')
     },
     handAttachment: {
       boneNameSubstrings: ['righthand'],

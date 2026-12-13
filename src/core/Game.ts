@@ -214,13 +214,21 @@ export class Game {
         // loading movie on slower PCs. They have already been warming beneath
         // the story; if a player skips it, keep them streaming in the
         // background instead of trapping the player on the loading card.
-        await prepareStartupHandoff(
-          async () => {
-            await this.ensureGameplayPrepared();
-          },
-          () => this.prepareFirstGameplayWorldAssets(),
-          (error) => console.error('[Game] Optional first-level scenery preparation failed:', error),
-        );
+        if (mode === 'continue') {
+          // The title menu has already been warming the opening scene in the
+          // background. Do not launch another opening-camera shader/LOD pass
+          // while a saved position is being restored; it can compete with the
+          // first visible frame, and that camera pose is unrelated to the save.
+          await this.ensureGameplayPrepared();
+        } else {
+          await prepareStartupHandoff(
+            async () => {
+              await this.ensureGameplayPrepared();
+            },
+            () => this.prepareFirstGameplayWorldAssets(),
+            (error) => console.error('[Game] Optional first-level scenery preparation failed:', error),
+          );
+        }
         console.info('[StartupPerf] In-game loading wait after story', {
           durationMs: +(performance.now() - handoffStartedAt).toFixed(1),
           optionalScenery: 'streaming in background',
