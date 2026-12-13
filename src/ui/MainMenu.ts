@@ -413,10 +413,11 @@ export class MainMenu {
     if (count) count.textContent = 'Preparando la partida…';
   }
 
-  public async completeInGameLoading(): Promise<void> {
-    // Keep the handoff perceptible for a moment on fast machines, but don't
-    // make a ready save wait for the whole decorative loading movie to end.
-    const loadingDeadline = this.inGameLoadingShownAt + 1100;
+  public async completeInGameLoading(minimumVisibleMs = 1100): Promise<void> {
+    // Continue is a direct save restore, so keep its decorative loading veil
+    // brief once a real gameplay frame has rendered. New Game keeps a longer
+    // minimum to make the story-to-world handoff readable.
+    const loadingDeadline = this.inGameLoadingShownAt + minimumVisibleMs;
     const bar = document.getElementById('in-game-loading-progress');
     if (bar) {
       bar.classList.remove('is-indeterminate');
@@ -1360,7 +1361,7 @@ export class MainMenu {
       this.transitionFinishing = false;
       return;
     }
-    await this.completeInGameLoading();
+    await this.completeInGameLoading(this.startMode === 'continue' ? 450 : 1100);
     this.transitionFinishing = false;
   }
 
