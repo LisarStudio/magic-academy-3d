@@ -355,8 +355,7 @@ export class MainMenu {
         video.removeEventListener('loadedmetadata', startPlayback);
         video.addEventListener('playing', onPlaying, { once: true });
         if (Number.isFinite(video.duration) && video.duration > 0) {
-          // A slight speed-up preserves the full loading movie while leaving
-          // room for the fade within the five-second handoff budget.
+          // Keep the transition clip moving without making it part of gameplay readiness.
           video.playbackRate = 1.1;
         }
         try { video.currentTime = 0; } catch { /* Metadata can still be settling. */ }
@@ -415,7 +414,9 @@ export class MainMenu {
   }
 
   public async completeInGameLoading(): Promise<void> {
-    const loadingDeadline = this.inGameLoadingShownAt + 4500;
+    // Keep the handoff perceptible for a moment on fast machines, but don't
+    // make a ready save wait for the whole decorative loading movie to end.
+    const loadingDeadline = this.inGameLoadingShownAt + 1100;
     const bar = document.getElementById('in-game-loading-progress');
     if (bar) {
       bar.classList.remove('is-indeterminate');
@@ -429,15 +430,13 @@ export class MainMenu {
     const screen = document.getElementById('in-game-loading');
     if (!screen) return;
     const video = document.getElementById('in-game-loading-video') as HTMLVideoElement | null;
-    // The movie starts as soon as the loading screen appears, while assets
-    // prepare. Let that playback finish; restarting it here added another full
-    // four seconds after preparation and made fast devices wait unnecessarily.
-    const playbackStarted = await this.inGameLoadingVideoPlay;
+    // Loading media is decorative. The world frame is already ready, so never
+    // wait on metadata, decoding, or the clip's end before revealing gameplay.
+    void this.inGameLoadingVideoPlay;
     if (video && !video.error && video.readyState >= HTMLMediaElement.HAVE_METADATA) {
       video.loop = false;
-      if (!playbackStarted && video.paused && !video.ended) {
-        // Start playback opportunistically. Waiting on this promise can take
-        // tens of seconds on a slow decoder even though the level is playable.
+      if (video.paused && !video.ended) {
+        // Start playback opportunistically; decoding is never a gameplay gate.
         void video.play().catch(() => { /* The poster remains as a visual fallback. */ });
       }
       if (!video.ended && !video.error && !video.paused) await new Promise<void>((resolve) => {
@@ -453,12 +452,15 @@ export class MainMenu {
         video.addEventListener('ended', finish, { once: true });
         video.addEventListener('error', finish, { once: true });
         // A damaged/unsupported media file must not strand the player here.
-        // The scene is already prepared before this method is called. Finish
-        // the loading veil by its wall-clock deadline even if decoding or a
-        // throttled tab makes the four-second clip advance more slowly.
+        // The scene is ready before this method is called. Finish the loading
+        // veil at the short minimum display time even if video decode stalls.
         const fallback = window.setTimeout(finish, Math.max(0, loadingDeadline - performance.now()));
         if (video.ended || video.error) finish();
       });
+    }
+    const minimumDisplayRemaining = loadingDeadline - performance.now();
+    if (minimumDisplayRemaining > 0) {
+      await new Promise<void>((resolve) => window.setTimeout(resolve, minimumDisplayRemaining));
     }
     // Fade the moving scene and UI to a real black frame first, then lift that
     // black overlay to reveal the already-rendered level cleanly.
