@@ -1,16 +1,17 @@
-# Rendimiento y tamaño de paquete — v0.0.150
+# Rendimiento y empaquetado — v0.0.152
 
-## Artefactos medidos
+## Artefacto Windows validado
 
 | Artefacto | Tamaño |
 |---|---:|
-| Instalador Windows NSIS x64 | 485,793,501 bytes |
-| Ejecutable Windows portable x64 | 391,186,356 bytes |
+| Carpeta `release/windows/win-unpacked` | 866,446,526 bytes |
+| `Wukong.exe` dentro de esa carpeta | 250,112,512 bytes |
+| Instalador NSIS / portable v0.0.152 | No disponible: NSIS falló al reservar 501,629,808 bytes en memoria. |
 
-Estos tamaños describen los archivos, no la velocidad del juego.
+La carpeta desempaquetada incluye el ejecutable, `resources/app.asar` y recursos; se debe conservar junta. El archivo Setup parcial y el portable anterior no son v0.0.152.
 
 ## Medición de ejecución
 
-No hay una medición actual comparable de frametime p50/p95, carga de GPU/VRAM o latencia desde Continuar hasta el primer fotograma en un PC físico. El informe histórico del 22-11 utilizó Chrome headless y registró pausas largas; esos resultados no representan el hardware de jugador ni permiten afirmar que se alcanzan 60 FPS.
+No hay mediciones comparables de frametime p50/p95, carga GPU/VRAM ni latencia desde Continuar hasta el primer fotograma en hardware físico. La pantalla de carga aparece al seleccionar Continuar y se mantiene hasta que se envía un fotograma del nivel; después de estar listo, el fundido espera como máximo 1.1 segundos de presentación. El tiempo total de preparación depende del equipo y no se midió en este entorno.
 
-El runtime Electron no pudo abrir una ventana jugable en el entorno administrado, por lo que no se simulan medidas de PC. En un PC con GPU y en Android/iPhone físicos se deben medir la misma escena, resolución y calidad, además del recorrido de inicio, cofre y cripta.
+El runtime Electron no abrió una ventana jugable en el entorno QA administrado, por lo que no se atribuyen cifras de rendimiento al PC ni a teléfonos. Se requiere una prueba en Windows normal, desktop GPU, Android y iPhone.

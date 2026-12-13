@@ -1,19 +1,25 @@
 import { access, stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 
 const require = createRequire(import.meta.url);
 const { extractFile, listPackage } = require('@electron/asar');
-const releaseDir = process.argv[2];
-if (!releaseDir) throw new Error('Usage: node scripts/verify-desktop-package.mjs <electron-builder output directory>');
+const outputDir = process.argv[2];
+if (!outputDir) throw new Error('Usage: node scripts/verify-desktop-package.mjs <electron-builder output directory or win-unpacked folder>');
 
-const appDir = join(releaseDir, 'win-unpacked');
+const unpackedOnly = basename(outputDir).toLowerCase() === 'win-unpacked';
+const releaseDir = outputDir;
+const appDir = unpackedOnly ? outputDir : join(releaseDir, 'win-unpacked');
 const asarPath = join(appDir, 'resources', 'app.asar');
+const executablePath = join(appDir, 'Wukong.exe');
 const setupPath = join(releaseDir, 'Wukong_Setup.exe');
 const portablePath = join(releaseDir, 'Wukong_Portable.exe');
-for (const path of [asarPath, setupPath]) await access(path);
+for (const path of [asarPath, executablePath]) await access(path);
+let setup = null;
+try { await access(setupPath); setup = await stat(setupPath); } catch { /* An unpacked-folder check doesn't require an installer. */ }
 let portable = null;
 try { await access(portablePath); portable = await stat(portablePath); } catch { /* Installer-only release. */ }
+if (!unpackedOnly && !setup) throw new Error(`Release output is missing the Windows installer: ${setupPath}`);
 
 const files = new Set(listPackage(asarPath).map((path) => path.replaceAll('\\', '/').replace(/^\//, '')));
 const bundledPackage = JSON.parse(extractFile(asarPath, 'package.json').toString('utf8'));
@@ -56,8 +62,7 @@ const requiredAssets = [
 const missingAssets = requiredAssets.filter((path) => !files.has(path));
 if (missingAssets.length) throw new Error(`Packaged app.asar is missing: ${missingAssets.join(', ')}`);
 
-const setup = await stat(setupPath);
-if (setup.size < 100_000_000 || (portable && portable.size < 100_000_000)) {
+if ((setup && setup.size < 100_000_000) || (portable && portable.size < 100_000_000)) {
   throw new Error(`Unexpectedly small installer/package: setup=${setup.size}, portable=${portable?.size ?? 'not built'}`);
 }
 
@@ -66,6 +71,7 @@ console.log(JSON.stringify({
   packagedFiles: files.size,
   checkedAssets: requiredAssets.length,
   version: bundledPackage.version,
-  setupBytes: setup.size,
+  packageMode: unpackedOnly ? 'unpacked-folder' : 'release-output',
+  setupBytes: setup?.size ?? null,
   portableBytes: portable?.size ?? null,
 }, null, 2));
