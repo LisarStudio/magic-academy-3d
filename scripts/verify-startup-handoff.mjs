@@ -6,6 +6,7 @@ const source = await readFile(new URL('../src/core/StartupHandoff.ts', import.me
 const menuSource = await readFile(new URL('../src/ui/MainMenu.ts', import.meta.url), 'utf8');
 const gameSource = await readFile(new URL('../src/core/Game.ts', import.meta.url), 'utf8');
 const weaponSource = await readFile(new URL('../src/player/WeaponConfig.ts', import.meta.url), 'utf8');
+const chestSource = await readFile(new URL('../src/levels/ChestCinematic.ts', import.meta.url), 'utf8');
 const htmlSource = await readFile(new URL('../index.html', import.meta.url), 'utf8');
 const compiled = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 },
@@ -107,6 +108,10 @@ const continueCallbackStart = gameSource.indexOf('onTransitionComplete: async (m
 const continueCallbackEnd = gameSource.indexOf('onGameplayFrameReady:', continueCallbackStart);
 const continueCallback = gameSource.slice(continueCallbackStart, continueCallbackEnd);
 assert.match(continueCallback, /if \(mode === 'continue'\)[\s\S]*await this\.ensureGameplayPrepared\(\);[\s\S]*else \{[\s\S]*prepareStartupHandoff\([\s\S]*this\.prepareFirstGameplayWorldAssets\(\)/, 'Continue must reuse prepared essentials without starting a second opening-camera shader warmup during save restoration');
+assert.match(gameSource, /onBeginTransition: \(mode, slotId\)[\s\S]*this\.startupMode = mode[\s\S]*if \(mode === 'new'\)[\s\S]*prepareFirstGameplayWorldAssets\(\)/, 'Continue must not start optional opening-scene visual preparation when restoring a saved position');
+assert.match(gameSource, /private prepareFirstGameplayWorldAssets\(\): Promise<void> \{[\s\S]*this\.startupMode === 'continue'[\s\S]*waitForInitialEnvironmentAssets\(\)[\s\S]*this\.startupMode === 'continue'\) return/, 'stop optional opening-scene warmup if Continue was selected while it was already in flight');
+assert.match(continueCallback, /if \(mode === 'continue'\) this\.mainMenu\.setInGameLoadingIndeterminate\('Restaurando tu partida guardada/,'Continue must label the visible loading state while the saved world is restored');
+assert.match(chestSource, /player\.obtainWeapon\('STAFF', false\)[\s\S]*player\.equipWeapon\('STAFF'\)/, 'collecting the chest staff must equip the restored back mount');
 const playerSource = await readFile(new URL('../src/player/PlayerController.ts', import.meta.url), 'utf8');
 assert.match(playerSource, /this\.staffBackRestPose = captureStaffBackRestPose\(backSocket\)/, 'capture the authored back mount before any temporary aerial reparenting');
 assert.match(weaponSource, /backAttachment:[\s\S]{0,500}position: new THREE\.Vector3\(0\.15, -0\.10, 0\.18\)[\s\S]*rotation: new THREE\.Euler\(0\.04, -0\.04, 0\.62, 'XYZ'\)/, 'preserve the last known-good shoulder-to-opposite-hip staff mount after pickup');

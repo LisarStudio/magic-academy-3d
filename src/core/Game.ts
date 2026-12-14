@@ -55,6 +55,7 @@ export class Game {
   private renderQuality = 1;
   private gameplayPrepared = false;
   private gameplayPreparation: Promise<void> | null = null;
+  private startupMode: 'new' | 'continue' | null = null;
   private firstGameplayWorldAssetsPreparation: Promise<void> | null = null;
   private staffVisualWarmup: Promise<void> | null = null;
   private startupPrefetchStarted = false;
@@ -146,6 +147,7 @@ export class Game {
           this.hud.hideBossHealth();
           this.level01?.cancelLetterChallenge();
         }
+        if (state === 'MenuIdle') this.startupMode = null;
         // The main menu is the last safe cover before a new game. Prepare the
         // playable scene there so skipping all story pages cannot expose a
         // long blocking load screen before gameplay.
@@ -160,7 +162,8 @@ export class Game {
         }
       },
       onStartIntroMusic: () => this.audioManager.startIntroMusic(),
-      onBeginTransition: (_mode, slotId) => {
+      onBeginTransition: (mode, slotId) => {
+        this.startupMode = mode;
         this.activeSaveSlot = slotId;
         this.hud.hideBossHealth();
         this.audioManager.resume();
@@ -175,9 +178,11 @@ export class Game {
         void this.ensureGameplayPrepared().catch((error: unknown) => {
           console.error('[Game] Gameplay preparation failed after starting a new game:', error);
         });
-        void this.ensureGameplayPrepared().then(() => this.prepareFirstGameplayWorldAssets()).catch((error: unknown) => {
-          console.error('[Game] First-level visual preparation failed during the transition:', error);
-        });
+        if (mode === 'new') {
+          void this.ensureGameplayPrepared().then(() => this.prepareFirstGameplayWorldAssets()).catch((error: unknown) => {
+            console.error('[Game] First-level visual preparation failed during the transition:', error);
+          });
+        }
       },
       onTransitionVideoReady: () => {
         // Prepare new and continued games beneath their transition video and
@@ -206,6 +211,7 @@ export class Game {
       },
       onTransitionComplete: async (mode, slotId) => {
         const handoffStartedAt = performance.now();
+        if (mode === 'continue') this.mainMenu.setInGameLoadingIndeterminate('Restaurando tu partida guardada…');
         // Keep the gameplay score audible under the original loading screen,
         // rather than starting it only after the level has finished preparing.
         this.audioManager.startGameplayMusic();
@@ -687,6 +693,10 @@ export class Game {
 
   /** Warm the essential opening environment while the intro still masks the world. */
   private prepareFirstGameplayWorldAssets(): Promise<void> {
+    // Continue can restore a save anywhere in the world (including the crypt).
+    // Opening-scene LODs and their shader warmup compete with that restore but
+    // are not required to make the saved position playable.
+    if (this.startupMode === 'continue') return Promise.resolve();
     if (this.firstGameplayWorldAssetsPreparation) return this.firstGameplayWorldAssetsPreparation;
     const level = this.level01;
     if (!level) return Promise.resolve();
@@ -695,6 +705,7 @@ export class Game {
       level.waitForInitialEnvironmentAssets(),
       level.loadIntroEnvironmentAssets(),
     ]).then(async () => {
+      if (this.startupMode === 'continue') return;
       // Build the compact pavilion and temple distance meshes before the
       // story ends. Otherwise the first gameplay RAF can submit the complete
       // landmarks and compile hundreds of visible material variants at once.
