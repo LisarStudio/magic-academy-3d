@@ -7,6 +7,7 @@ import * as THREE from 'three';
 
 const source = await readFile(new URL('../src/player/StaffBackSocket.ts', import.meta.url), 'utf8');
 const playerSource = await readFile(new URL('../src/player/PlayerController.ts', import.meta.url), 'utf8');
+const weaponConfigSource = await readFile(new URL('../src/player/WeaponConfig.ts', import.meta.url), 'utf8');
 const compiled = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 },
 }).outputText;
@@ -72,4 +73,10 @@ assert.doesNotMatch(staffFactory, /authoredStaff\.scale\.multiplyScalar\(scale\)
 assert.doesNotMatch(playerSource, /backStaff\.scale\.setScalar\(1\)/,
   'do not reset the back mount scale after creating its scaled visual');
 
-console.log(JSON.stringify({ result: 'PASS', assertions: 13, aerialFollow: true, authoredRestored: true, centeredStaffScale: true }));
+const staffDefinitionStart = weaponConfigSource.indexOf("STAFF: {");
+const nextWeaponStart = weaponConfigSource.indexOf("SWORD: {", staffDefinitionStart);
+const staffDefinition = weaponConfigSource.slice(staffDefinitionStart, nextWeaponStart);
+assert.match(staffDefinition, /backAttachment:[\s\S]*position: new THREE\.Vector3\(0\.00, 0\.12, -0\.115\)[\s\S]*rotation: new THREE\.Euler\(0\.06, -0\.08, 0\.68/,
+  'the collected staff must sit diagonally on the authored back-facing side, not through the front of Wukong');
+
+console.log(JSON.stringify({ result: 'PASS', assertions: 14, aerialFollow: true, authoredRestored: true, centeredStaffScale: true, backFacingMount: true }));

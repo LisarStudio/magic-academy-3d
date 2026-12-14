@@ -39,10 +39,11 @@ export const WEAPON_DEFINITIONS: Record<WeaponType, WeaponDefinition> = {
     backAttachment: {
       boneNameSubstrings: ['spine2', 'chest', 'upperchest'],
       fallbackBoneNames: ['spine1', 'spine'],
-      // Keep the authored shoulder-to-opposite-hip pose that was in place
-      // before the pickup regression. This rig faces its back along local +Z.
-      position: new THREE.Vector3(0.15, -0.10, 0.18),
-      rotation: new THREE.Euler(0.04, -0.04, 0.62, 'XYZ')
+      // The authored Wukong rig faces its back along local -Z. Keep the staff
+      // on that side of the torso, running diagonally from shoulder to hip.
+      // Positive Z puts the collected staff in front of the character.
+      position: new THREE.Vector3(0.00, 0.12, -0.115),
+      rotation: new THREE.Euler(0.06, -0.08, 0.68, 'XYZ')
     },
     handAttachment: {
       boneNameSubstrings: ['righthand'],

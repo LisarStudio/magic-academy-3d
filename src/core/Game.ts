@@ -148,16 +148,17 @@ export class Game {
           this.level01?.cancelLetterChallenge();
         }
         if (state === 'MenuIdle') this.startupMode = null;
-        // The main menu is the last safe cover before a new game. Prepare the
-        // playable scene there so skipping all story pages cannot expose a
-        // long blocking load screen before gameplay.
+        // Warm the playable scene and its visible landmarks beneath the menu.
+        // Keep opening-camera LOD generation and shader compilation out of
+        // this shared path: Continue can restore anywhere in the world, and
+        // those new-game-only passes used to compete with saved-world restore.
         if (state === 'MenuIdle' && !this.startupPrefetchStarted && !this.gameplayPrepared) {
           this.startupPrefetchStarted = true;
           void this.ensureGameplayPrepared()
-            .then(() => this.prepareFirstGameplayWorldAssets())
+            .then(() => this.level01?.loadIntroEnvironmentAssets())
             .catch((error: unknown) => {
               this.startupPrefetchStarted = false;
-              console.error('[Game] Could not prefetch the first playable scene during menu idle:', error);
+              console.error('[Game] Could not prefetch the playable scene during menu idle:', error);
             });
         }
       },
