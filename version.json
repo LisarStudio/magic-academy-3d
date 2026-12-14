@@ -1,8 +1,8 @@
 {
   "version": "0.0.155",
-  "cacheVersion": "0.0.155+c0f862c.dirty.local-mxles53t",
+  "cacheVersion": "0.0.155+c0f862c",
   "commit": "c0f862caf0c5a49202b92616875016e51176aa61",
-  "buildId": "local-mxles53t",
-  "builtAtUTC": "2026-12-13T05:34:04.505Z",
-  "dirtyWorkingTree": true
+  "buildId": "wukong-release-v0155",
+  "builtAtUTC": "2026-12-14T18:03:29.703Z",
+  "dirtyWorkingTree": false
 }
