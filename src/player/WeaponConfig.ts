@@ -39,11 +39,10 @@ export const WEAPON_DEFINITIONS: Record<WeaponType, WeaponDefinition> = {
     backAttachment: {
       boneNameSubstrings: ['spine2', 'chest', 'upperchest'],
       fallbackBoneNames: ['spine1', 'spine'],
-      // Restore the last established shoulder-to-opposite-hip pose from the
-      // original character setup. The newer offset pushed the staff too far
-      // behind the rig after pickup, making it appear displaced from Wukong.
-      position: new THREE.Vector3(0.00, 0.12, -0.115),
-      rotation: new THREE.Euler(0.06, -0.08, 0.68, 'XYZ')
+      // Keep the authored shoulder-to-opposite-hip pose that was in place
+      // before the pickup regression. This rig faces its back along local +Z.
+      position: new THREE.Vector3(0.15, -0.10, 0.18),
+      rotation: new THREE.Euler(0.04, -0.04, 0.62, 'XYZ')
     },
     handAttachment: {
       boneNameSubstrings: ['righthand'],

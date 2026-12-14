@@ -435,29 +435,10 @@ export class MainMenu {
     // wait on metadata, decoding, or the clip's end before revealing gameplay.
     void this.inGameLoadingVideoPlay;
     if (video && !video.error && video.readyState >= HTMLMediaElement.HAVE_METADATA) {
-      video.loop = false;
-      if (video.paused && !video.ended) {
-        // Start playback opportunistically; decoding is never a gameplay gate.
-        void video.play().catch(() => { /* The poster remains as a visual fallback. */ });
-      }
-      if (!video.ended && !video.error && !video.paused) await new Promise<void>((resolve) => {
-        let settled = false;
-        const finish = () => {
-          if (settled) return;
-          settled = true;
-          window.clearTimeout(fallback);
-          video.removeEventListener('ended', finish);
-          video.removeEventListener('error', finish);
-          resolve();
-        };
-        video.addEventListener('ended', finish, { once: true });
-        video.addEventListener('error', finish, { once: true });
-        // A damaged/unsupported media file must not strand the player here.
-        // The scene is ready before this method is called. Finish the loading
-        // veil at the short minimum display time even if video decode stalls.
-        const fallback = window.setTimeout(finish, Math.max(0, loadingDeadline - performance.now()));
-        if (video.ended || video.error) finish();
-      });
+      // The animation communicates progress; its full duration must not add
+      // several seconds after the world has already rendered a playable frame.
+      // Starting or decoding the video is opportunistic and never gates entry.
+      if (video.paused && !video.ended) void video.play().catch(() => {});
     }
     const minimumDisplayRemaining = loadingDeadline - performance.now();
     if (minimumDisplayRemaining > 0) {
