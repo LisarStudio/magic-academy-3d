@@ -10,7 +10,10 @@ const git = (args: string[], fallback: string): string => {
   catch { return fallback; }
 };
 const commit = (process.env.GITHUB_SHA || git(['rev-parse', 'HEAD'], 'unknown')).toLowerCase();
-const dirtyTree = process.env.GITHUB_ACTIONS === 'true' ? false : Boolean(git(['status', '--porcelain'], ''));
+// Incremental production builds stage generated bundles under .build-tmp
+// before Vite evaluates this config. Ignore untracked outputs so those builds
+// retain the clean source commit instead of stamping a false dirty version.
+const dirtyTree = process.env.GITHUB_ACTIONS === 'true' ? false : Boolean(git(['status', '--porcelain', '--untracked-files=no'], ''));
 const buildId = process.env.BUILD_ID || `local-${Date.now().toString(36)}`;
 const builtAtUTC = process.env.BUILD_TIME_UTC || new Date().toISOString();
 const cacheVersion = `${version}+${commit.slice(0, 7)}${dirtyTree ? `.dirty.${buildId}` : ''}`;
