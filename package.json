@@ -1,7 +1,7 @@
 {
   "name": "magic-academy-3d",
   "private": true,
-  "version": "0.0.158",
+  "version": "0.0.159",
   "description": "Windows desktop edition of La Leyenda de Wukong",
   "author": "Lisar Studio",
   "type": "module",
@@ -19,7 +19,7 @@
     "assets:pavilion-lod": "node scripts/generate-pavilion-lod.mjs",
     "assets:temple-lod": "node scripts/generate-temple-lod.mjs",
     "assets:temple-far-lod": "node scripts/generate-temple-lod.mjs far",
-    "test": "node scripts/verify-progression-runtime.mjs && node scripts/verify-silvio-letter-challenge.mjs && node scripts/verify-staff-back-socket.mjs && node scripts/verify-compact-animation-assets.mjs && node scripts/verify-animation-uprightness.mjs && node scripts/verify-boss-hud-runtime.mjs && node scripts/verify-startup-handoff.mjs && node scripts/verify-crypt-save-restore.mjs && node scripts/verify-chest-cinematic.mjs && node scripts/verify-attack-input-release.mjs",
+    "test": "node scripts/verify-progression-runtime.mjs && node scripts/verify-silvio-letter-challenge.mjs && node scripts/verify-staff-back-socket.mjs && node scripts/verify-compact-animation-assets.mjs && node scripts/verify-animation-uprightness.mjs && node scripts/verify-boss-hud-runtime.mjs && node scripts/verify-startup-handoff.mjs && node scripts/verify-crypt-save-restore.mjs && node scripts/verify-chest-cinematic.mjs && node scripts/verify-attack-input-release.mjs && node scripts/verify-day-night-cycle.mjs",
     "preview": "vite preview",
     "start:desktop": "electron .",
     "package:windows": "npm run build:desktop && electron-builder --win nsis portable",

@@ -69,7 +69,8 @@ export class DayNightCycle {
     this.hemisphereLight = config.hemisphereLight;
     this.rimLight = config.rimLight;
     this.playerRoot = config.playerRoot;
-    this.cycleDuration = (config.realSecondsPerGameHour ?? (config.cycleDuration ?? 72 * 60) / 24) * 24;
+    // The design brief sets a complete in-game day to 48 real minutes.
+    this.cycleDuration = (config.realSecondsPerGameHour ?? (config.cycleDuration ?? 48 * 60) / 24) * 24;
     this.initialHour = ((config.initialHour ?? 21) % 24 + 24) % 24;
     this.hour = this.initialHour;
 
@@ -233,9 +234,13 @@ export function lanternLevelForHour(hour: number): number {
   const h = ((hour % 24) + 24) % 24;
   const smooth = (a: number, b: number, x: number) => THREE.MathUtils.smoothstep(x, a, b);
   if (h < 5 || h >= 20) return 1;
-  if (h < 8) return THREE.MathUtils.lerp(1, 0.1, smooth(5, 8, h));
+  if (h < 6) return THREE.MathUtils.lerp(1, 0.35, smooth(5, 6, h));
+  if (h < 7) return 0.35;
+  if (h < 8) return THREE.MathUtils.lerp(0.35, 0.1, smooth(7, 8, h));
   if (h < 17) return 0.1;
-  return THREE.MathUtils.lerp(0.1, 1, smooth(17, 20, h));
+  if (h < 18) return THREE.MathUtils.lerp(0.1, 0.65, smooth(17, 18, h));
+  if (h < 19) return 0.65;
+  return THREE.MathUtils.lerp(0.65, 1, smooth(19, 20, h));
 }
 
 export function directionForHour(hour: number, target = new THREE.Vector3()): THREE.Vector3 {
@@ -252,10 +257,14 @@ function colorsForHour(h: number, cycle: DayNightCycle): { sky: THREE.Color; fog
   const smooth = (a: number, b: number, x: number) => THREE.MathUtils.smoothstep(x, a, b);
   const color = (out: THREE.Color, from: THREE.Color, to: THREE.Color, t: number) => out.lerpColors(from, to, THREE.MathUtils.clamp(t, 0, 1));
   let sky: THREE.Color, ambient: THREE.Color, sunColor: THREE.Color;
-  if (h >= 5 && h < 8) {
-    const t = smooth(5, 8, h); sky = color(paletteScratch.sky, cycle['nightSky'], cycle['dawnSky'], t); ambient = color(paletteScratch.ambient, cycle['nightAmbient'], cycle['warmAmbient'], t); sunColor = color(paletteScratch.sunColor, cycle['warmSun'], cycle['warmSun'], t);
+  if (h >= 5 && h < 6) {
+    const t = smooth(5, 6, h); sky = color(paletteScratch.sky, cycle['nightSky'], cycle['dawnSky'], t); ambient = color(paletteScratch.ambient, cycle['nightAmbient'], cycle['warmAmbient'], t); sunColor = cycle['warmSun'];
+  } else if (h >= 6 && h < 7) {
+    sky = cycle['dawnSky']; ambient = cycle['warmAmbient']; sunColor = cycle['warmSun'];
+  } else if (h >= 7 && h < 8) {
+    const t = smooth(7, 8, h); sky = color(paletteScratch.sky, cycle['dawnSky'], cycle['daySky'], t); ambient = color(paletteScratch.ambient, cycle['warmAmbient'], cycle['dayAmbient'], t); sunColor = color(paletteScratch.sunColor, cycle['warmSun'], cycle['whiteSun'], t);
   } else if (h >= 8 && h < 17) {
-    sky = color(paletteScratch.sky, cycle['dawnSky'], cycle['daySky'], smooth(8, 9, h)); ambient = color(paletteScratch.ambient, cycle['warmAmbient'], cycle['dayAmbient'], smooth(8, 9, h)); sunColor = color(paletteScratch.sunColor, cycle['warmSun'], cycle['whiteSun'], smooth(8, 10, h));
+    sky = cycle['daySky']; ambient = cycle['dayAmbient']; sunColor = cycle['whiteSun'];
   } else if (h >= 17 && h < 18) {
     const t = smooth(17, 18, h); sky = color(paletteScratch.sky, cycle['daySky'], cycle['duskSky'], t); ambient = color(paletteScratch.ambient, cycle['dayAmbient'], cycle['warmAmbient'], t); sunColor = color(paletteScratch.sunColor, cycle['whiteSun'], cycle['warmSun'], t);
   } else if (h >= 18 && h < 19) {

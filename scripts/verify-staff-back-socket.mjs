@@ -6,6 +6,7 @@ import ts from 'typescript';
 import * as THREE from 'three';
 
 const source = await readFile(new URL('../src/player/StaffBackSocket.ts', import.meta.url), 'utf8');
+const playerSource = await readFile(new URL('../src/player/PlayerController.ts', import.meta.url), 'utf8');
 const compiled = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 },
 }).outputText;
@@ -57,4 +58,18 @@ assert.ok(socket.getWorldQuaternion(new THREE.Quaternion()).angleTo(expectedWorl
   'after landing, the staff orientation must follow Wukong without retaining the roll pose');
 assert.ok(initialWorldQuaternion.length() > 0.99, 'the initial socket world transform is valid');
 
-console.log(JSON.stringify({ result: 'PASS', assertions: 10, aerialFollow: true, authoredRestored: true }));
+// AssetManager centers baculo.glb by storing the inverse center in the root
+// wrapper's position. Scaling that root directly changes its vertex scale but
+// leaves the translation untouched; scale a separate mount so both scale
+// together and the equipped staff remains centered on the back socket.
+const staffFactoryStart = playerSource.indexOf('private createStaffVisual(');
+const staffFactoryEnd = playerSource.indexOf('public initStaffMeshes()', staffFactoryStart);
+const staffFactory = playerSource.slice(staffFactoryStart, staffFactoryEnd);
+assert.match(staffFactory, /mount\.scale\.setScalar\(scale\)[\s\S]*mount\.add\(authoredStaff\)/,
+  'the normalized staff wrapper and its center offset must scale together in an outer mount');
+assert.doesNotMatch(staffFactory, /authoredStaff\.scale\.multiplyScalar\(scale\)/,
+  'do not scale the normalized GLB root while leaving its center-compensation offset unchanged');
+assert.doesNotMatch(playerSource, /backStaff\.scale\.setScalar\(1\)/,
+  'do not reset the back mount scale after creating its scaled visual');
+
+console.log(JSON.stringify({ result: 'PASS', assertions: 13, aerialFollow: true, authoredRestored: true, centeredStaffScale: true }));

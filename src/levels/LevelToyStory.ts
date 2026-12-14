@@ -858,7 +858,7 @@ export class LevelToyStory {
     skyAnchor.add(starField);
     scene.add(skyAnchor);
 
-    // One 24-minute game clock drives sky, lighting, lanterns and constellation
+    // One 48-minute game clock drives sky, lighting, lanterns and constellation
     // night-window presentation. World updates already stop while gameplay is paused.
     this.dayNightCycle = new DayNightCycle(
       scene,
@@ -866,7 +866,7 @@ export class LevelToyStory {
       this.sceneManager.ambientLight,
       this.cloudsUniforms,
       {
-        realSecondsPerGameHour: 60,
+        realSecondsPerGameHour: 120,
         initialHour: 21,
         renderer: this.sceneManager.renderer,
         moonLight,

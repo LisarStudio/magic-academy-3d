@@ -230,11 +230,11 @@ export class PlayerController {
       // and hand sockets do not duplicate GPU buffers or parse the GLB again.
       const authoredStaff = this.staffModelTemplate.clone(true);
       authoredStaff.name = `${name}_baculo_glb`;
-      authoredStaff.scale.multiplyScalar(scale);
       // AssetManager already normalizes and centers the authored GLB in its
       // wrapper's local space. Do not center this clone again with a world
       // space Box3 center: that moves the shaft away from the back socket as
-      // soon as the chest equips it.
+      // soon as the chest equips it. Scale the outer mount below so the
+      // wrapper's centering offset scales with the geometry too.
       authoredStaff.traverse((object) => {
         const mesh = object as THREE.Mesh;
         if (mesh.isMesh) {
@@ -242,11 +242,12 @@ export class PlayerController {
           mesh.receiveShadow = false;
         }
       });
+      mount.scale.setScalar(scale);
       mount.add(authoredStaff);
     } else {
       // Keep a known-safe fallback if the optional weapon asset cannot load.
       const fallback = StaffFactory.createStaff(`${name}_fallback`);
-      fallback.scale.setScalar(scale);
+      mount.scale.setScalar(scale);
       mount.add(fallback);
     }
     return mount;
@@ -305,7 +306,6 @@ export class PlayerController {
     const backSocket = new THREE.Group();
     backSocket.name = 'wukong_sacred_staff_back_socket';
     // The GLB is normalized once on load and shares immutable mesh resources.
-    backStaff.scale.setScalar(1);
     backStaff.position.set(0, 0, 0);
     backStaff.rotation.set(0, 0, 0);
     backSocket.add(backStaff);
