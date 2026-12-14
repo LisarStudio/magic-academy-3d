@@ -1,8 +1,8 @@
 {
-  "version": "0.0.157",
-  "cacheVersion": "0.0.157+6ce99a1",
-  "commit": "6ce99a1913847028feab6c456e6e62baaf38bca3",
-  "buildId": "wukong-release-v0157",
-  "builtAtUTC": "2026-12-14T19:27:06.003Z",
+  "version": "0.0.158",
+  "cacheVersion": "0.0.158+6709de2",
+  "commit": "6709de233127fc59954dc5df0274801ef7429139",
+  "buildId": "wukong-release-v0158-r1",
+  "builtAtUTC": "2026-12-14T20:08:46.325Z",
   "dirtyWorkingTree": false
 }
