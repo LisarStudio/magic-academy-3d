@@ -240,7 +240,7 @@ export class MainMenu {
     return this.waitForVideoData(this.introVideo, 'La_leyenda_de_Wukong_Intro');
   }
 
-  public showInGameLoading(): void {
+  public showInGameLoading(message = 'Preparando el nivel…'): void {
     const screen = document.getElementById('in-game-loading');
     if (!screen) return;
     this.inGameLoadingShownAt = performance.now();
@@ -296,7 +296,7 @@ export class MainMenu {
     bar?.classList.remove('is-indeterminate');
     if (bar) bar.style.width = `${this.inGameLoadingProgress}%`;
     const label = document.getElementById('in-game-loading-status');
-    if (label) label.textContent = 'Preparando el nivel…';
+    if (label) label.textContent = message;
     const count = document.getElementById('in-game-loading-count');
     if (count) count.textContent = 'Cargando recursos del nivel';
     window.clearInterval(this.inGameLoadingProgressTimer);
@@ -1318,9 +1318,11 @@ export class MainMenu {
     // Both start paths need a visible loading movie before level preparation
     // begins. Only New Game plays the story; Continue resumes its saved slot.
     try {
-      this.showInGameLoading();
+      this.showInGameLoading(this.startMode === 'continue' ? 'Restaurando tu partida guardada…' : 'Preparando el nivel…');
       this.startInGameLoadingAnimation();
-      await this.clearStartCinematicUnderLoading();
+      // Continue has no start movie to fade out. The loading screen is already
+      // on top, so skip the otherwise unnecessary 320 ms video transition.
+      await this.clearStartCinematicUnderLoading(this.startMode === 'continue');
       await this.callbacks.onTransitionComplete(this.startMode, this.startSlotId);
     } catch (error) {
       console.error('[MainMenu] Could not enter gameplay after the transition:', error);
@@ -1346,7 +1348,7 @@ export class MainMenu {
     this.transitionFinishing = false;
   }
 
-  private async clearStartCinematicUnderLoading(): Promise<void> {
+  private async clearStartCinematicUnderLoading(skipVideoFade = false): Promise<void> {
     this.mainMenu.classList.add('hidden');
     this.dialog.classList.add('hidden');
     document.getElementById('start-screen')?.classList.add('hidden');
@@ -1360,7 +1362,7 @@ export class MainMenu {
     backdrop?.classList.add('is-ending');
     if (backdrop) backdrop.style.background = 'transparent';
     this.startVideo.classList.remove('is-visible');
-    await this.waitForOpacityTransition(this.startVideo);
+    if (!skipVideoFade) await this.waitForOpacityTransition(this.startVideo);
     this.startVideo.pause();
     backdrop?.classList.add('hidden');
     backdrop?.classList.remove('is-ending');

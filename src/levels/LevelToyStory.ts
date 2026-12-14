@@ -938,12 +938,32 @@ export class LevelToyStory {
       try { return { status: 'fulfilled', value: await loader.loadAsync(path) }; }
       catch (reason) { return { status: 'rejected', reason }; }
     };
-    const pavilionResult = await loadLandmark(`${base}${mobileTextures ? 'chinese-pavilion-mobile.glb' : 'chinese-pavilion.glb'}${version}`);
-    // Restored PBR maps exported from the supplied Blender source; the legacy
-    // GLB had materials but zero image textures and rendered almost white.
-    const templeResult = await loadLandmark(`${base}${mobileTextures ? 'wukong-chinese-temple-mobile.glb' : 'wukong-chinese-temple-textured.glb'}?v=temple-pbr-2`);
-    const lionResult = await loadLandmark(`${base}wukong-porcelain-lion.glb${version}`);
-    const lampResult = await loadLandmark(`${base}wukong-red-lamp.glb${version}`);
+    const landmarkPaths = [
+      `${base}${mobileTextures ? 'chinese-pavilion-mobile.glb' : 'chinese-pavilion.glb'}${version}`,
+      // Restored PBR maps exported from the supplied Blender source; the legacy
+      // GLB had materials but zero image textures and rendered almost white.
+      `${base}${mobileTextures ? 'wukong-chinese-temple-mobile.glb' : 'wukong-chinese-temple-textured.glb'}?v=temple-pbr-2`,
+      `${base}wukong-porcelain-lion.glb${version}`,
+      `${base}wukong-red-lamp.glb${version}`,
+    ];
+    let pavilionResult: PromiseSettledResult<GLTF>;
+    let templeResult: PromiseSettledResult<GLTF>;
+    let lionResult: PromiseSettledResult<GLTF>;
+    let lampResult: PromiseSettledResult<GLTF>;
+    if (mobileTextures) {
+      // Keep the mobile memory and decode peak bounded.
+      pavilionResult = await loadLandmark(landmarkPaths[0]);
+      templeResult = await loadLandmark(landmarkPaths[1]);
+      lionResult = await loadLandmark(landmarkPaths[2]);
+      lampResult = await loadLandmark(landmarkPaths[3]);
+    } else {
+      // Continue was waiting for four scenery GLBs downloaded and parsed one
+      // after another. Parallelize the desktop loads while the loading veil is
+      // visible; this shortens restore time without increasing mobile memory.
+      [pavilionResult, templeResult, lionResult, lampResult] = await Promise.all(
+        landmarkPaths.map((path) => loadLandmark(path))
+      );
+    }
     console.info('[StartupPerf] Landmark GLBs ready', {
       durationMs: +(performance.now() - environmentStartedAt).toFixed(1),
       device: mobileTextures ? 'mobile' : 'desktop',

@@ -231,16 +231,10 @@ export class PlayerController {
       const authoredStaff = this.staffModelTemplate.clone(true);
       authoredStaff.name = `${name}_baculo_glb`;
       authoredStaff.scale.multiplyScalar(scale);
-      if (name === 'staff_on_back') {
-        // The GLB's nested transforms offset the visible shaft from its root.
-        // Center this carried copy so the back socket positions the geometry,
-        // instead of leaving the staff floating across the chest.
-        authoredStaff.updateWorldMatrix(true, true);
-        const visibleBounds = new THREE.Box3().setFromObject(authoredStaff);
-        if (!visibleBounds.isEmpty()) {
-          authoredStaff.position.sub(visibleBounds.getCenter(new THREE.Vector3()));
-        }
-      }
+      // AssetManager already normalizes and centers the authored GLB in its
+      // wrapper's local space. Do not center this clone again with a world
+      // space Box3 center: that moves the shaft away from the back socket as
+      // soon as the chest equips it.
       authoredStaff.traverse((object) => {
         const mesh = object as THREE.Mesh;
         if (mesh.isMesh) {

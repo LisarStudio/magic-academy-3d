@@ -49,7 +49,7 @@ assert.match(playIntro, /await this\.playStudioIntro\(\)[\s\S]*const audioStart[
 assert.doesNotMatch(playIntro, /showIntroStartPrompt/, 'an autoplay audio restriction must not restore the startup gate');
 
 const transitionStart = menuSource.indexOf('private async finishTransition(): Promise<void>');
-const transitionEnd = menuSource.indexOf('private async clearStartCinematicUnderLoading()', transitionStart);
+const transitionEnd = menuSource.indexOf('private async clearStartCinematicUnderLoading(', transitionStart);
 assert.notEqual(transitionStart, -1, 'start transition implementation must exist');
 assert.notEqual(transitionEnd, -1, 'start transition must end before cinematic cleanup helper');
 const transition = menuSource.slice(transitionStart, transitionEnd);
